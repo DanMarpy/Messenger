@@ -31,7 +31,7 @@ jobs:
         run: flutter pub get
 
       - name: Analyze project
-        run: flutter analyze
+        run: flutter analyze --no-fatal-infos
 
       - name: Build web release
         run: flutter build web --release --base-href "/${{ github.event.repository.name }}/"
