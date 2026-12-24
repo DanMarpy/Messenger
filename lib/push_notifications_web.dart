@@ -1,8 +1,8 @@
 import 'dart:convert';
 import 'dart:js_interop';
+import 'dart:typed_data';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:web/web.dart' as web;
-import 'dart:typed_data';
 
 @JS('window._deferredInstallPrompt')
 external JSAny? get _deferredInstallPrompt;
@@ -89,24 +89,36 @@ Future<bool> syncWebPushSubscription({
 
   if (!enabled) {
     if (existingSub != null) {
-      final map = jsonDecode(_stringifyJs(existingSub.toJSON())) as Map<String, dynamic>;
+      final map =
+          jsonDecode(_stringifyJs(existingSub.toJSON())) as Map<String, dynamic>;
       final endpoint = (map['endpoint'] ?? '').toString();
       if (endpoint.isNotEmpty) {
-        await supabase.from('push_subscriptions').delete().eq('endpoint', endpoint);
+        await supabase
+            .from('push_subscriptions')
+            .delete()
+            .eq('endpoint', endpoint);
       }
       await existingSub.unsubscribe().toDart;
     }
     return true;
   }
 
-  if (vapidPublicKey.trim().isEmpty) return false;
+  final cleanedKey = vapidPublicKey.trim();
+  if (cleanedKey.isEmpty) return false;
+
+  final keyBytes = _decodeVapidPublicKey(cleanedKey);
+  if (keyBytes.length != 65 || keyBytes.first != 0x04) {
+    throw StateError(
+      'Ungültiger VAPID_PUBLIC_KEY (Länge: ${keyBytes.length}, erstes Byte: ${keyBytes.first})',
+    );
+  }
 
   final sub = existingSub ??
       await registration.pushManager
           .subscribe(
             web.PushSubscriptionOptionsInit(
               userVisibleOnly: true,
-              applicationServerKey: _base64UrlToUint8List(vapidPublicKey),
+              applicationServerKey: keyBytes.toJS,
             ),
           )
           .toDart;
@@ -133,12 +145,16 @@ Future<bool> syncWebPushSubscription({
   return true;
 }
 
-JSUint8Array _base64UrlToUint8List(String base64Url) {
-  final normalized = base64Url.replaceAll('-', '+').replaceAll('_', '/');
+Uint8List _decodeVapidPublicKey(String rawKey) {
+  var cleaned = rawKey.trim();
+  if ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'"))) {
+    cleaned = cleaned.substring(1, cleaned.length - 1).trim();
+  }
+  final normalized = cleaned.replaceAll('-', '+').replaceAll('_', '/');
   final padded = normalized.padRight(
     normalized.length + ((4 - normalized.length % 4) % 4),
     '=',
   );
-  final bytes = Uint8List.fromList(base64Decode(padded));
-  return bytes.toJS;
+  return Uint8List.fromList(base64Decode(padded));
 }

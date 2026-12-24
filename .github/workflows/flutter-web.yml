@@ -34,7 +34,7 @@ jobs:
         run: flutter analyze --no-fatal-infos
 
       - name: Build web release
-        run: flutter build web --release --base-href "/${{ github.event.repository.name }}/" --dart-define=VAPID_PUBLIC_KEY=${{ secrets.VAPID_PUBLIC_KEY }}
+        run: flutter build web --release --base-href "/${{ github.event.repository.name }}/" --dart-define="VAPID_PUBLIC_KEY=${{ secrets.VAPID_PUBLIC_KEY }}"
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
