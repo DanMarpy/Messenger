@@ -38,6 +38,10 @@ class UserSession { // NEU: Hält Rolle und Mandanten-Zuordnung nach Login
 // NEU: Zentrale Einstellungen für Push-Benachrichtigungen (pro Session/User)
 class AppSettingsController extends ChangeNotifier {
   static const _storagePrefix = 'messenger_push_enabled_v1_'; // NEU
+  static const _vapidPublicKey = String.fromEnvironment(
+    'VAPID_PUBLIC_KEY',
+    defaultValue: 'Bi-EVVRWIaJpoMT3wT8_xFzez3iRyP2dEcTHt_k_Qe5UasgDpHJdUOS3itCdiv9Y6CHOJ4EUbdMnLn2OU7R3cDA',
+  );
 
   String? _activeUserKey; // NEU
   bool _pushEnabled = false;
@@ -46,28 +50,66 @@ class AppSettingsController extends ChangeNotifier {
   // NEU: Beim Login/Session-Start gespeicherten Zustand laden
   void bindUser(String userName) {
     final normalized = userName.trim();
+    if (normalized.isEmpty) return;
     if (_activeUserKey == normalized) return;
+
     _activeUserKey = normalized;
-    _pushEnabled = loadPushEnabledPref('$_storagePrefix$normalized');
+    final key = '$_storagePrefix$normalized';
+    _pushEnabled = loadPushEnabledPref(key);
     notifyListeners();
+
+    // Im Hintergrund Subscription auffrischen, falls Push bereits aktiv war
+    if (_pushEnabled && getWebPushPermission() == 'granted') {
+      Future<void>.microtask(() async {
+        final ok = await syncWebPushSubscription(
+          userName: normalized,
+          enabled: true,
+          vapidPublicKey: _vapidPublicKey,
+        );
+        if (!ok) return;
+      });
+    }
   }
 
   Future<bool> setPushEnabled(bool enabled) async {
 
-    final key = _storagePrefix + (_activeUserKey ?? 'default'); // NEU
+    final user = (_activeUserKey ?? '').trim();
+    final key = '$_storagePrefix${user.isEmpty ? 'default' : user}';
 
     if (!enabled) {
       _pushEnabled = false;
       savePushEnabledPref(key, false); // NEU
+      if (user.isNotEmpty) {
+        await syncWebPushSubscription(
+          userName: user,
+          enabled: false,
+          vapidPublicKey: _vapidPublicKey,
+        );
+      }
       notifyListeners();
       return true;
     }
     // NEU: Fordert im Browser Notification-Berechtigung an (falls Web)
     final granted = await requestWebPushPermission();
-    _pushEnabled = granted;
-    savePushEnabledPref(key, granted); // NEU
+    if (!granted) {
+      _pushEnabled = false;
+      savePushEnabledPref(key, false);
+      notifyListeners();
+      return false;
+    }
+
+    final synced = user.isEmpty
+        ? false
+        : await syncWebPushSubscription(
+            userName: user,
+            enabled: true,
+            vapidPublicKey: _vapidPublicKey,
+          );
+
+    _pushEnabled = synced;
+    savePushEnabledPref(key, synced); // NEU
     notifyListeners();
-    return granted;
+    return synced;
   }
 }
 

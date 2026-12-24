@@ -1,8 +1,14 @@
+import 'dart:convert';
 import 'dart:js_interop';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:web/web.dart' as web;
+import 'dart:typed_data';
 
 @JS('window._deferredInstallPrompt')
 external JSAny? get _deferredInstallPrompt;
+
+@JS('JSON.stringify')
+external String _stringifyJs(JSAny? value);
 
 Future<bool> requestWebPushPermission() async {
   final permission = web.Notification.permission;
@@ -23,35 +29,33 @@ Future<void> showWebPushNotification({
   try {
     final container = web.window.navigator.serviceWorker;
     final registration = await container.ready.toDart;
-    final options = web.NotificationOptions(
-      body: safeBody,
-      icon: 'icons/Icon-192.png',
-      badge: 'icons/Icon-192.png',
-    );
-    await registration.showNotification(title, options).toDart;
+    await registration
+        .showNotification(
+          title,
+          web.NotificationOptions(
+            body: safeBody,
+            icon: 'icons/Icon-192.png',
+            badge: 'icons/Icon-192.png',
+          ),
+        )
+        .toDart;
     return;
   } catch (_) {
     // Fallback, falls kein aktiver Service Worker bereitsteht
   }
 
-  web.Notification(
-    title,
-    web.NotificationOptions(body: safeBody),
-  );
+  web.Notification(title, web.NotificationOptions(body: safeBody));
 }
 
-// NEU: Prüft Standalone-/Home-Bildschirm-Modus
 bool isRunningAsPwa() {
   return web.window.matchMedia('(display-mode: standalone)').matches;
 }
 
-// NEU: Erkennt iOS-Browser
 bool isIosWeb() {
   final ua = web.window.navigator.userAgent.toLowerCase();
   return ua.contains('iphone') || ua.contains('ipad') || ua.contains('ipod');
 }
 
-// NEU: Install-Prompt-Fallback für Android/Chrome
 Future<bool> triggerInstallPrompt() async {
   if (_deferredInstallPrompt == null) return false;
   web.window.alert(
@@ -60,14 +64,81 @@ Future<bool> triggerInstallPrompt() async {
   return true;
 }
 
-// NEU: Liest gespeicherten Schalter aus localStorage und gleicht mit Browser-Recht ab
+String getWebPushPermission() => web.Notification.permission;
+
 bool loadPushEnabledPref(String storageKey) {
-  final raw = web.window.localStorage.getItem(storageKey);
-  if (raw != 'true') return false;
-  return web.Notification.permission == 'granted';
+  return web.window.localStorage.getItem(storageKey) == 'true';
 }
 
-// NEU: Speichert Schalter dauerhaft in localStorage
 void savePushEnabledPref(String storageKey, bool enabled) {
   web.window.localStorage.setItem(storageKey, enabled ? 'true' : 'false');
+}
+
+Future<bool> syncWebPushSubscription({
+  required String userName,
+  required bool enabled,
+  required String vapidPublicKey,
+}) async {
+  final normalizedUser = userName.trim();
+  if (normalizedUser.isEmpty) return false;
+
+  final supabase = Supabase.instance.client;
+  final container = web.window.navigator.serviceWorker;
+  final registration = await container.ready.toDart;
+  final existingSub = await registration.pushManager.getSubscription().toDart;
+
+  if (!enabled) {
+    if (existingSub != null) {
+      final map = jsonDecode(_stringifyJs(existingSub.toJSON())) as Map<String, dynamic>;
+      final endpoint = (map['endpoint'] ?? '').toString();
+      if (endpoint.isNotEmpty) {
+        await supabase.from('push_subscriptions').delete().eq('endpoint', endpoint);
+      }
+      await existingSub.unsubscribe().toDart;
+    }
+    return true;
+  }
+
+  if (vapidPublicKey.trim().isEmpty) return false;
+
+  final sub = existingSub ??
+      await registration.pushManager
+          .subscribe(
+            web.PushSubscriptionOptionsInit(
+              userVisibleOnly: true,
+              applicationServerKey: _base64UrlToUint8List(vapidPublicKey),
+            ),
+          )
+          .toDart;
+
+  final map = jsonDecode(_stringifyJs(sub.toJSON())) as Map<String, dynamic>;
+  final keys = (map['keys'] as Map<String, dynamic>? ?? {});
+  final endpoint = (map['endpoint'] ?? '').toString();
+  final p256dh = (keys['p256dh'] ?? '').toString();
+  final auth = (keys['auth'] ?? '').toString();
+
+  if (endpoint.isEmpty || p256dh.isEmpty || auth.isEmpty) return false;
+
+  await supabase.from('push_subscriptions').upsert(
+    {
+      'user_name': normalizedUser,
+      'endpoint': endpoint,
+      'p256dh': p256dh,
+      'auth': auth,
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    },
+    onConflict: 'endpoint',
+  );
+
+  return true;
+}
+
+JSUint8Array _base64UrlToUint8List(String base64Url) {
+  final normalized = base64Url.replaceAll('-', '+').replaceAll('_', '/');
+  final padded = normalized.padRight(
+    normalized.length + ((4 - normalized.length % 4) % 4),
+    '=',
+  );
+  final bytes = Uint8List.fromList(base64Decode(padded));
+  return bytes.toJS;
 }
