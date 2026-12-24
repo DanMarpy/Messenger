@@ -106,8 +106,8 @@ Future<bool> syncWebPushSubscription({
   final cleanedKey = vapidPublicKey.trim();
   if (cleanedKey.isEmpty) return false;
 
-  final keyBytes = _decodeVapidPublicKey(cleanedKey);
-  if (keyBytes.length != 65 || keyBytes.first != 0x04) {
+  final keyBytes = _decodeVapidPublicKey(cleanedKey);//Wichtig für nachrichten
+  if (keyBytes.length != 65 || keyBytes.first != 0x04) { 
     throw StateError(
       'Ungültiger VAPID_PUBLIC_KEY (Länge: ${keyBytes.length}, erstes Byte: ${keyBytes.first})',
     );
