@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'push_notifications_stub.dart'
+    if (dart.library.js_interop) 'push_notifications_web.dart';
 
 import 'list.dart';
 
@@ -33,8 +35,40 @@ class UserSession { // NEU: Hält Rolle und Mandanten-Zuordnung nach Login
   bool get isSeller => role == 'verkaeufer'; // NEU
 }
 
-class MessengerApp extends StatelessWidget {
+// NEU: Zentrale Einstellungen für Push-Benachrichtigungen (pro Session/User)
+class AppSettingsController extends ChangeNotifier {
+  bool _pushEnabled = false;
+  bool get pushEnabled => _pushEnabled;
+
+  Future<bool> setPushEnabled(bool enabled) async {
+    if (!enabled) {
+      _pushEnabled = false;
+      notifyListeners();
+      return true;
+    }
+    // NEU: Fordert im Browser Notification-Berechtigung an (falls Web)
+    final granted = await requestWebPushPermission();
+    _pushEnabled = granted;
+    notifyListeners();
+    return granted;
+  }
+}
+
+class MessengerApp extends StatefulWidget { // GEÄNDERT: StatefulWidget für AppSettingsController
   const MessengerApp({super.key});
+
+  @override
+  State<MessengerApp> createState() => _MessengerAppState();
+}
+
+class _MessengerAppState extends State<MessengerApp> {
+  final AppSettingsController _settings = AppSettingsController(); // NEU
+
+  @override
+  void dispose() {
+    _settings.dispose(); // NEU
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -45,13 +79,14 @@ class MessengerApp extends StatelessWidget {
         colorSchemeSeed: Colors.blueGrey,
         useMaterial3: true,
       ),
-      home: const LoginGate(),
+      home: LoginGate(settings: _settings), // GEÄNDERT: Settings durchreichen
     );
   }
 }
 
 class LoginGate extends StatefulWidget {
-  const LoginGate({super.key});
+  final AppSettingsController settings; // NEU
+  const LoginGate({super.key, required this.settings}); // GEÄNDERT
 
   @override
   State<LoginGate> createState() => _LoginGateState();
@@ -124,7 +159,12 @@ class _LoginGateState extends State<LoginGate> {
 
       if (!mounted) return;
       Navigator.of(context).pushReplacement(
-        MaterialPageRoute(builder: (_) => BottomMenuShell(session: session)), // GEÄNDERT: Übergibt UserSession statt nur Name
+       MaterialPageRoute(
+          builder: (_) => BottomMenuShell( // GEÄNDERT: Übergibt UserSession + Settings
+            session: session,
+            settings: widget.settings, // NEU
+          ),
+        ),
       );
     } catch (e) {
       setState(() => _error = 'Fehler: $e');
@@ -205,7 +245,12 @@ class _LoginGateState extends State<LoginGate> {
 /// Verkäufer: Messenger + Liste | Käufer: nur Messenger // GEÄNDERT
 class BottomMenuShell extends StatefulWidget {
   final UserSession session; // GEÄNDERT: Nutzt UserSession statt currentUser-String
-  const BottomMenuShell({super.key, required this.session}); // GEÄNDERT
+  final AppSettingsController settings; // NEU
+  const BottomMenuShell({
+    super.key,
+    required this.session,
+    required this.settings, // NEU
+  });
 
   @override
   State<BottomMenuShell> createState() => _BottomMenuShellState();
@@ -216,35 +261,263 @@ class _BottomMenuShellState extends State<BottomMenuShell> {
 
   @override
   Widget build(BuildContext context) {
-    if (!widget.session.isSeller) { // NEU: Käufer sehen keine Listen-Navigation
-      return MessengerPage(session: widget.session); // NEU
-    } // NEU
+    final isSeller = widget.session.isSeller; // NEU
 
-    final pages = [
-      MessengerPage(session: widget.session), // GEÄNDERT
-      const ExcelListPage(),
+    // NEU: Gemeinsames IndexedStack mit SettingsPage als eigener Seite für beide Rollen
+    final pages = <Widget>[
+      MessengerPage(session: widget.session, settings: widget.settings), // GEÄNDERT
+      if (isSeller) const ExcelListPage(), // GEÄNDERT: Nur für Verkäufer im Stack
+      SettingsPage(session: widget.session, settings: widget.settings), // NEU: Eigener Tab
     ];
+
+    final destinations = <NavigationDestination>[
+      const NavigationDestination(
+        icon: Icon(Icons.chat_bubble_outline),
+        selectedIcon: Icon(Icons.chat_bubble),
+        label: 'Messenger',
+      ),
+      if (isSeller) // GEÄNDERT
+        const NavigationDestination(
+          icon: Icon(Icons.table_chart_outlined),
+          selectedIcon: Icon(Icons.table_chart),
+          label: 'Liste',
+        ),
+      const NavigationDestination(
+        icon: Icon(Icons.settings_outlined), // NEU
+        selectedIcon: Icon(Icons.settings), // NEU
+        label: 'Einstellungen', // NEU
+      ),
+    ];
+
+    final safeIndex = _selectedIndex.clamp(0, pages.length - 1); // NEU: Schutz vor Out-of-Range
 
     return Scaffold(
       body: IndexedStack(
-        index: _selectedIndex,
+        index: safeIndex, // GEÄNDERT
         children: pages,
       ),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedIndex,
+        selectedIndex: safeIndex, // GEÄNDERT
         onDestinationSelected: (index) => setState(() => _selectedIndex = index),
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.chat_bubble_outline),
-            selectedIcon: Icon(Icons.chat_bubble),
-            label: 'Messenger',
+        destinations: destinations,
+      ),
+    );
+  }
+}
+
+// NEU: Eigene Einstellungs-Seite für Push-Schalter & Chat-Löschung (nur Verkäufer)
+class SettingsPage extends StatefulWidget {
+  final UserSession session;
+  final AppSettingsController settings;
+
+  const SettingsPage({
+    super.key,
+    required this.session,
+    required this.settings,
+  });
+
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  List<String> _partners = [];
+  String? _selectedChatPartner;
+  bool _loadingPartners = true;
+  bool _deleting = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPartnersForDelete();
+  }
+
+  Future<void> _loadPartnersForDelete() async {
+    if (!widget.session.isSeller) { // NEU: Käufer laden keine Lösch-Liste
+      setState(() => _loadingPartners = false);
+      return;
+    }
+    setState(() => _loadingPartners = true);
+    try {
+      final rows = await supabase
+          .from('Messengerapp_Login')
+          .select('Name')
+          .eq('rolle', 'kaeufer')
+          .eq('erstellt_von', widget.session.name)
+          .order('Name', ascending: true);
+
+      final names = rows
+          .map((r) => (r['Name'] ?? '').toString())
+          .where((n) => n.isNotEmpty)
+          .toList();
+
+      if (!mounted) return;
+      setState(() {
+        _partners = names;
+        _selectedChatPartner = names.isNotEmpty ? names.first : null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Partner konnten nicht geladen werden: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _loadingPartners = false);
+    }
+  }
+
+  Future<void> _deleteSelectedChatHistory() async {
+    // NEU: Harte Rollen-Guard (nicht nur UI-Ausblendung)
+    if (!widget.session.isSeller) { // NEU
+      if (!mounted) return; // NEU
+      ScaffoldMessenger.of(context).showSnackBar( // NEU
+        const SnackBar(content: Text('Nur Verkäufer dürfen den Chatverlauf löschen.')), // NEU
+      ); // NEU
+      return; // NEU
+    } // NEU
+
+    final partner = _selectedChatPartner;
+    if (partner == null) return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Chatverlauf löschen?'),
+        content: Text(
+          'Alle Nachrichten zwischen ${widget.session.name} und $partner werden unwiderruflich gelöscht.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Abbrechen'),
           ),
-          NavigationDestination(
-            icon: Icon(Icons.table_chart_outlined),
-            selectedIcon: Icon(Icons.table_chart),
-            label: 'Liste',
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Endgültig löschen'),
           ),
         ],
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    setState(() => _deleting = true);
+    final chatId = buildChatId(widget.session.name, partner);
+    try {
+      // NEU: Löscht den kompletten 1:1-Chatverlauf anhand der deterministischen chat_id
+      await supabase.from('Messengerapp_Chat').delete().eq('chat_id', chatId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar( // GEÄNDERT: Nach mounted-Guard aufrufen
+        SnackBar(content: Text('Chatverlauf mit $partner wurde gelöscht.')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar( // GEÄNDERT
+        SnackBar(content: Text('Löschen fehlgeschlagen: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _deleting = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Einstellungen')),
+      body: AnimatedBuilder( // NEU: Reagiert auf Änderungen am Push-Schalter
+        animation: widget.settings,
+        builder: (context, _) {
+          return ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              if (!isRunningAsPwa()) ...[
+                Card(
+                  margin: const EdgeInsets.only(bottom: 16),
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const Icon(Icons.install_mobile),
+                            const SizedBox(width: 8),
+                            Text(
+                              'Auf Home-Bildschirm installieren',
+                              style: Theme.of(context).textTheme.titleSmall,
+                            ),
+                          ],
+                        ),
+                        if (!isIosWeb()) ...[
+                          const SizedBox(height: 12),
+                          FilledButton.icon(
+                            onPressed: () => triggerInstallPrompt(),
+                            icon: const Icon(Icons.download),
+                            label: const Text('Installieren'),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+              SwitchListTile( // NEU: Pushnachrichten auf Ja/Nein stellen
+                title: const Text('Pushnachrichten'),
+                subtitle: Text(
+                  widget.settings.pushEnabled
+                      ? 'Status: Ja (Browser-Benachrichtigungen aktiv)'
+                      : 'Status: Nein',
+                ),
+                value: widget.settings.pushEnabled,
+                onChanged: (val) async {
+                  final ok = await widget.settings.setPushEnabled(val);
+                  if (!context.mounted) return;
+                  if (val && !ok) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Browser hat Push-Berechtigung abgelehnt.'),
+                      ),
+                    );
+                  }
+                },
+              ),
+              const Divider(height: 32),
+              if (widget.session.isSeller) ...[ // NEU: Lösch-Funktion ausschließlich für Verkäufer
+                Text(
+                  'Chatverlauf löschen (nur Verkäufer)',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                const SizedBox(height: 12),
+                if (_loadingPartners)
+                  const LinearProgressIndicator()
+                else if (_partners.isEmpty)
+                  const Text('Keine Käufer-Chats vorhanden.')
+                else ...[
+                  DropdownButtonFormField<String>(
+                    key: ValueKey(_selectedChatPartner), // NEU: Synchronisiert bei Änderung
+                    initialValue: _selectedChatPartner, // GEÄNDERT
+                    decoration: const InputDecoration(
+                      labelText: 'Chat auswählen',
+                      border: OutlineInputBorder(),
+                    ),
+                    items: _partners
+                        .map((p) => DropdownMenuItem(value: p, child: Text(p)))
+                        .toList(),
+                    onChanged: (val) => setState(() => _selectedChatPartner = val),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    style: FilledButton.styleFrom(backgroundColor: Colors.red),
+                    onPressed: _deleting ? null : _deleteSelectedChatHistory,
+                    icon: const Icon(Icons.delete_forever),
+                    label: Text(_deleting ? 'Lösche...' : 'Chatverlauf komplett löschen'),
+                  ),
+                ],
+              ],
+            ],
+          );
+        },
       ),
     );
   }
@@ -252,7 +525,12 @@ class _BottomMenuShellState extends State<BottomMenuShell> {
 
 class MessengerPage extends StatefulWidget {
   final UserSession session; // GEÄNDERT
-  const MessengerPage({super.key, required this.session}); // GEÄNDERT
+  final AppSettingsController settings; // NEU
+  const MessengerPage({
+    super.key,
+    required this.session, // GEÄNDERT
+    required this.settings, // NEU
+  });
 
   @override
   State<MessengerPage> createState() => _MessengerPageState();
@@ -269,6 +547,7 @@ class _MessengerPageState extends State<MessengerPage> {
   List<String> _partners = []; // NEU: Isolierte Chatpartner des aktuellen Users
   String? _selectedPartner; // NEU: Aktuell geöffneter 1:1-Chat
   bool _loadingPartners = true; // NEU
+  final Set<String> _notifiedMessageKeys = {}; // NEU: Deduplizierung für lokale Push-Hinweise
 
   @override
   void initState() { // NEU
@@ -324,11 +603,12 @@ class _MessengerPageState extends State<MessengerPage> {
     final nameCtrl = TextEditingController(); // NEU
     final passCtrl = TextEditingController(); // NEU
     String? dialogError; // NEU
+    String? createdBuyerName; // NEU: Sicherer Zwischenspeicher vor dispose()
 
     final created = await showDialog<bool>( // NEU
       context: context, // NEU
       builder: (context) => StatefulBuilder( // NEU
-        builder: (context, setDialogState) => AlertDialog( // NEU
+        builder: (dialogContext, setDialogState) => AlertDialog( // NEU
           title: const Text('Käufer hinzufügen'), // NEU
           content: Column( // NEU
             mainAxisSize: MainAxisSize.min, // NEU
@@ -351,7 +631,7 @@ class _MessengerPageState extends State<MessengerPage> {
           ), // NEU
           actions: [ // NEU
             TextButton( // NEU
-              onPressed: () => Navigator.pop(context, false), // NEU
+              onPressed: () => Navigator.pop(dialogContext, false), // NEU
               child: const Text('Abbrechen'), // NEU
             ), // NEU
             FilledButton( // NEU
@@ -369,7 +649,8 @@ class _MessengerPageState extends State<MessengerPage> {
                       .select('Name') // NEU
                       .eq('Name', buyerName) // NEU
                       .maybeSingle(); // NEU
-
+                  
+                  if (!dialogContext.mounted) return; // NEU: Passender Context-Check
                   if (existing != null) { // NEU
                     setDialogState(() => dialogError = 'Name existiert bereits.'); // NEU
                     return; // NEU
@@ -382,7 +663,8 @@ class _MessengerPageState extends State<MessengerPage> {
                     'erstellt_von': widget.session.name, // NEU: Bindung an aktuellen Verkäufer
                   }); // NEU
 
-                  if (context.mounted) Navigator.pop(context, true); // NEU
+                  createdBuyerName = buyerName;
+                  if (dialogContext.mounted) Navigator.pop(dialogContext, true); // GEÄNDERT
                 } catch (e) { // NEU
                   setDialogState(() => dialogError = 'Fehler: $e'); // NEU
                 } // NEU
@@ -394,25 +676,35 @@ class _MessengerPageState extends State<MessengerPage> {
       ), // NEU
     ); // NEU
 
-    final addedName = nameCtrl.text.trim(); // NEU: Vor dispose sichern
     nameCtrl.dispose(); // NEU
     passCtrl.dispose(); // NEU
 
-    if (created == true && mounted) { // NEU
+    final buyerName = createdBuyerName; // NEU: Lokale Kopie für Dart-Flow-Analyse
+    if (created == true && mounted && buyerName != null) { // GEÄNDERT
       await _loadPartners(); // NEU
+      if (!mounted) return; // NEU: Nach await erneut prüfen
       setState(() { // NEU
-        if (_partners.contains(addedName)) { // NEU
-          _selectedPartner = addedName; // NEU: Direkt in den neuen Chat wechseln
+        if (_partners.contains(buyerName)) { // GEÄNDERT
+          _selectedPartner = buyerName; // GEÄNDERT: Direkt in den neuen Chat wechseln
         } // NEU
       }); // NEU
-    } // NEU
-  } // NEU
+    } /// NEU
+  }// NEU
 
   void _logout() { // NEU: Zurück zum LoginGate
     Navigator.of(context).pushAndRemoveUntil( // NEU
-      MaterialPageRoute(builder: (_) => const LoginGate()), // NEU
+      MaterialPageRoute(builder: (_) => LoginGate(settings: widget.settings)), // GEÄNDERT
       (_) => false, // NEU
     ); // NEU
+  }
+
+  // NEU: Optionaler Hook für GitHub-Actions-Dispatch (besser über Supabase Edge Function statt Client-PAT)
+  Future<void> _notifyGitHubWorkflowStub({
+    required String recipient,
+    required String chatId,
+  }) async {
+    if (!widget.settings.pushEnabled) return;
+    debugPrint('Push hook (GitHub workflow stub): recipient=$recipient chatId=$chatId');
   }
 
   Future<void> _sendMessage() async {
@@ -436,20 +728,42 @@ class _MessengerPageState extends State<MessengerPage> {
     }
 
     final me = widget.session.name; // NEU
+    final chatId = buildChatId(me, partner);
 
     try {
       await supabase.from('Messengerapp_Chat').insert({
         'Name': me, // GEÄNDERT
         'Empfaenger': partner, // NEU: Zielperson speichern
-        'chat_id': buildChatId(me, partner), // NEU: 1:1-Chat-Schlüssel speichern
+        'chat_id': chatId, // NEU: 1:1-Chat-Schlüssel speichern
         'Nachricht': text,
       });
+      await _notifyGitHubWorkflowStub(recipient: partner, chatId: chatId); // NEU
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Senden fehlgeschlagen: $e')),
       );
     }
+  }
+
+// GEÄNDERT: Saubere Signatur (ohne Tippfehler) für eingehende Browser-Pushs
+  void _triggerLocalPushForIncoming(
+    List<Map<String, dynamic>> chatMessages,
+    String me,
+  ) {
+    if (!widget.settings.pushEnabled || chatMessages.isEmpty) return;
+    final latest = chatMessages.last;
+    final sender = (latest['Name'] ?? '').toString();
+    if (sender.isEmpty || sender == me) return;
+
+    final key = '${latest['id'] ?? ''}|${latest['created_at'] ?? ''}|$sender';
+    if (_notifiedMessageKeys.contains(key)) return;
+    _notifiedMessageKeys.add(key);
+
+    showWebPushNotification(
+      title: 'Messenger',
+      body: 'Nachricht erhalten',
+    );
   }
 
   @override
@@ -543,6 +857,12 @@ class _MessengerPageState extends State<MessengerPage> {
                             (sender == partner && receiver == me); // NEU
                         return matchesChatId || (chatId.isEmpty && matchesPair); // NEU
                     }).toList(); // NEU
+
+                    // NEU: Lokaler Push-Hinweis bei neuer eingehender Nachricht
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      _triggerLocalPushForIncoming(messages, me);
+                    });
+
                     if (messages.isEmpty) {
                       return const Center(child: Text('Noch keine Nachrichten.'));
                     }

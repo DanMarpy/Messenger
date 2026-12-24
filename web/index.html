@@ -22,6 +22,7 @@
 
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes"> <!-- NEU: Ergänzung für ältere iOS-Versionen -->
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="apple-mobile-web-app-title" content="messengerapp">
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
@@ -42,5 +43,21 @@
     * https://docs.flutter.dev/platform-integration/web/initialization
   -->
   <script src="flutter_bootstrap.js" async></script>
+
+  <script>
+    // NEU: Install-Prompt für Android/Chrome zwischenspeichern
+    window._deferredInstallPrompt = null;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      window._deferredInstallPrompt = e;
+    });
+
+    // NEU: Eigenen Service Worker für Push-Nachrichten registrieren
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('push_sw.js');
+      });
+    }
+  </script>
 </body>
 </html>
