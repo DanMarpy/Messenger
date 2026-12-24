@@ -41,3 +41,15 @@ Future<bool> triggerInstallPrompt() async {
   );
   return true;
 }
+
+// NEU: Liest gespeicherten Schalter aus localStorage und gleicht mit Browser-Recht ab
+bool loadPushEnabledPref(String storageKey) {
+  final raw = web.window.localStorage.getItem(storageKey);
+  if (raw != 'true') return false;
+  return web.Notification.permission == 'granted';
+}
+
+// NEU: Speichert Schalter dauerhaft in localStorage
+void savePushEnabledPref(String storageKey, bool enabled) {
+  web.window.localStorage.setItem(storageKey, enabled ? 'true' : 'false');
+}

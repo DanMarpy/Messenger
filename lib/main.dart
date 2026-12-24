@@ -37,18 +37,35 @@ class UserSession { // NEU: Hält Rolle und Mandanten-Zuordnung nach Login
 
 // NEU: Zentrale Einstellungen für Push-Benachrichtigungen (pro Session/User)
 class AppSettingsController extends ChangeNotifier {
+  static const _storagePrefix = 'messenger_push_enabled_v1_'; // NEU
+
+  String? _activeUserKey; // NEU
   bool _pushEnabled = false;
   bool get pushEnabled => _pushEnabled;
 
+  // NEU: Beim Login/Session-Start gespeicherten Zustand laden
+  void bindUser(String userName) {
+    final normalized = userName.trim();
+    if (_activeUserKey == normalized) return;
+    _activeUserKey = normalized;
+    _pushEnabled = loadPushEnabledPref('$_storagePrefix$normalized');
+    notifyListeners();
+  }
+
   Future<bool> setPushEnabled(bool enabled) async {
+
+    final key = _storagePrefix + (_activeUserKey ?? 'default'); // NEU
+
     if (!enabled) {
       _pushEnabled = false;
+      savePushEnabledPref(key, false); // NEU
       notifyListeners();
       return true;
     }
     // NEU: Fordert im Browser Notification-Berechtigung an (falls Web)
     final granted = await requestWebPushPermission();
     _pushEnabled = granted;
+    savePushEnabledPref(key, granted); // NEU
     notifyListeners();
     return granted;
   }
@@ -156,6 +173,8 @@ class _LoginGateState extends State<LoginGate> {
         role: (row['rolle'] ?? 'kaeufer').toString(), // NEU
         createdBy: row['erstellt_von']?.toString(), // NEU
       );
+
+      widget.settings.bindUser(session.name); // NEU: Gespeicherten Push-Status für diesen User laden
 
       if (!mounted) return;
       Navigator.of(context).pushReplacement(
