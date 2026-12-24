@@ -12,14 +12,32 @@ Future<bool> requestWebPushPermission() async {
   return result.toDart == 'granted';
 }
 
-void showWebPushNotification({required String title, required String body}) {
-  if (web.Notification.permission == 'granted') {
-    // GEÄNDERT: Diskretes Kurz-Popup ohne Klartext
-    web.Notification(
-      title,
-      web.NotificationOptions(body: 'Nachricht erhalten'),
+Future<void> showWebPushNotification({
+  required String title,
+  required String body,
+}) async {
+  if (web.Notification.permission != 'granted') return;
+
+  const safeBody = 'Nachricht erhalten';
+
+  try {
+    final container = web.window.navigator.serviceWorker;
+    final registration = await container.ready.toDart;
+    final options = web.NotificationOptions(
+      body: safeBody,
+      icon: 'icons/Icon-192.png',
+      badge: 'icons/Icon-192.png',
     );
+    await registration.showNotification(title, options).toDart;
+    return;
+  } catch (_) {
+    // Fallback, falls kein aktiver Service Worker bereitsteht
   }
+
+  web.Notification(
+    title,
+    web.NotificationOptions(body: safeBody),
+  );
 }
 
 // NEU: Prüft Standalone-/Home-Bildschirm-Modus

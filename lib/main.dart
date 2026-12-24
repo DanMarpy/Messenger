@@ -772,17 +772,31 @@ class _MessengerPageState extends State<MessengerPage> {
   ) {
     if (!widget.settings.pushEnabled || chatMessages.isEmpty) return;
     final latest = chatMessages.last;
-    final sender = (latest['Name'] ?? '').toString();
-    if (sender.isEmpty || sender == me) return;
+    final sender = (latest['Name'] ?? '').toString().trim();
+    final currentUser = me.trim();
+    if (sender.isEmpty || sender == currentUser) return;
 
-    final key = '${latest['id'] ?? ''}|${latest['created_at'] ?? ''}|$sender';
+    final receiver = (latest['Empfaenger'] ?? latest['empfaenger'] ?? '')
+        .toString()
+        .trim();
+    if (receiver.isNotEmpty && receiver != currentUser) return;
+    
+    final rawId = latest['id']?.toString() ?? '';
+    final createdAt = (latest['created_at'] ?? '').toString();
+    final content = (latest['Nachricht'] ?? latest['text'] ?? '').toString();
+    final key = rawId.isNotEmpty
+        ? 'id:$rawId'
+        : 'ts:$createdAt|from:$sender|len:${content.length}';
+    
     if (_notifiedMessageKeys.contains(key)) return;
     _notifiedMessageKeys.add(key);
 
-    showWebPushNotification(
-      title: 'Messenger',
-      body: 'Nachricht erhalten',
-    );
+    Future<void>.microtask(() async {
+      await showWebPushNotification(
+        title: 'Messenger',
+        body: 'Nachricht erhalten',
+      );
+    });
   }
 
   @override
