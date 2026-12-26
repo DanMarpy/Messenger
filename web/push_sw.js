@@ -22,12 +22,22 @@ self.addEventListener('push', function (event) {
   }
 
   event.waitUntil(
-    self.registration.showNotification(title, {
-      body,
-      icon: 'icons/Icon-192.png',
-      badge: 'icons/Icon-192.png',
-      tag: 'messenger-incoming',
-      renotify: true,
+    clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      const hasFocusedClient = clientList.some(
+        (client) => client.visibilityState === 'visible' && client.focused
+      );
+
+      if (hasFocusedClient) {
+        return;
+      }
+
+      return self.registration.showNotification(title, {
+        body,
+        icon: 'icons/Icon-192.png',
+        badge: 'icons/Icon-192.png',
+        tag: 'messenger-incoming',
+        renotify: true,
+      });
     })
   );
 });
