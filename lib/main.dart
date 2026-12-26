@@ -113,6 +113,103 @@ class AppSettingsController extends ChangeNotifier {
   }
 }
 
+// NEU: Verwaltet ungelesene Chats im RAM (für Tab-Punkt & ChoiceChip-Punkt)
+class UnreadChatsController extends ChangeNotifier {
+  final Set<String> _unreadSenders = <String>{};
+  final Set<String> _seenMessageKeys = <String>{};
+  bool _initializedOnce = false;
+
+  bool get hasUnread => _unreadSenders.isNotEmpty;
+
+  bool isUnread(String userName) => _unreadSenders.contains(userName.trim());
+
+  void markRead(String? userName) {
+    final key = (userName ?? '').trim();
+    if (key.isEmpty) return;
+    if (_unreadSenders.remove(key)) {
+      notifyListeners();
+    }
+  }
+
+  void handleIncomingMessages(
+    List<Map<String, dynamic>> messages, {
+    required String currentUser,
+    required String? activePartner,
+    required bool isMessengerTabActive,
+  }) {
+    final me = currentUser.trim();
+    if (me.isEmpty) return;
+
+    // Beim allerersten Stream-Snapshot nur Keys merken, damit alte Chats
+    // nach einem Reload nicht alle sofort als "neu" aufleuchten.
+    if (!_initializedOnce) {
+      _initializedOnce = true;
+      for (final row in messages) {
+        final key = _messageKey(row);
+        if (key != null) _seenMessageKeys.add(key);
+      }
+      return;
+    }
+
+    bool changed = false;
+    for (final row in messages) {
+      final sender = (row['Name'] ?? '').toString().trim();
+      if (sender.isEmpty || sender == me) continue;
+
+      final receiver = (row['Empfaenger'] ?? row['empfaenger'] ?? '')
+          .toString()
+          .trim();
+      if (receiver.isNotEmpty && receiver != me) continue;
+
+      final key = _messageKey(row);
+      if (key == null || _seenMessageKeys.contains(key)) continue;
+      _seenMessageKeys.add(key);
+
+      final viewingThisChat =
+          isMessengerTabActive && (activePartner ?? '').trim() == sender;
+      if (viewingThisChat) {
+        if (_unreadSenders.remove(sender)) changed = true;
+      } else {
+        if (_unreadSenders.add(sender)) changed = true;
+      }
+    }
+
+    if (changed) notifyListeners();
+  }
+
+  String? _messageKey(Map<String, dynamic> row) {
+    final rawId = row['id']?.toString() ?? '';
+    final sender = (row['Name'] ?? '').toString().trim();
+    final createdAt = (row['created_at'] ?? '').toString();
+    final content = (row['Nachricht'] ?? row['text'] ?? '').toString();
+    if (rawId.isNotEmpty) return 'id:$rawId';
+    if (sender.isEmpty && createdAt.isEmpty && content.isEmpty) return null;
+    return 'ts:$createdAt|from:$sender|len:${content.length}';
+  }
+}
+
+Widget _buildUnreadDotIcon(IconData icon, {required bool showDot}) {
+  return Stack(
+    clipBehavior: Clip.none,
+    children: [
+      Icon(icon),
+      if (showDot)
+        Positioned(
+          right: -2,
+          top: -2,
+          child: Container(
+            width: 9,
+            height: 9,
+            decoration: const BoxDecoration(
+              color: Colors.redAccent,
+              shape: BoxShape.circle,
+            ),
+          ),
+        ),
+    ],
+  );
+}
+
 class MessengerApp extends StatefulWidget { // GEÄNDERT: StatefulWidget für AppSettingsController
   const MessengerApp({super.key});
 
@@ -122,9 +219,11 @@ class MessengerApp extends StatefulWidget { // GEÄNDERT: StatefulWidget für Ap
 
 class _MessengerAppState extends State<MessengerApp> {
   final AppSettingsController _settings = AppSettingsController(); // NEU
+  final UnreadChatsController _unreadChats = UnreadChatsController(); // NEU
 
   @override
   void dispose() {
+    _unreadChats.dispose(); // NEU
     _settings.dispose(); // NEU
     super.dispose();
   }
@@ -138,14 +237,22 @@ class _MessengerAppState extends State<MessengerApp> {
         colorSchemeSeed: Colors.blueGrey,
         useMaterial3: true,
       ),
-      home: LoginGate(settings: _settings), // GEÄNDERT: Settings durchreichen
+      home: LoginGate(
+        settings: _settings,
+        unreadChats: _unreadChats, // NEU
+      ),
     );
   }
 }
 
 class LoginGate extends StatefulWidget {
-  final AppSettingsController settings; // NEU
-  const LoginGate({super.key, required this.settings}); // GEÄNDERT
+  final AppSettingsController settings;
+  final UnreadChatsController unreadChats; // NEU
+  const LoginGate({
+    super.key,
+    required this.settings,
+    required this.unreadChats, // NEU
+  });
 
   @override
   State<LoginGate> createState() => _LoginGateState();
@@ -224,6 +331,7 @@ class _LoginGateState extends State<LoginGate> {
           builder: (_) => BottomMenuShell( // GEÄNDERT: Übergibt UserSession + Settings
             session: session,
             settings: widget.settings, // NEU
+            unreadChats: widget.unreadChats, // NEU
           ),
         ),
       );
@@ -307,10 +415,12 @@ class _LoginGateState extends State<LoginGate> {
 class BottomMenuShell extends StatefulWidget {
   final UserSession session; // GEÄNDERT: Nutzt UserSession statt currentUser-String
   final AppSettingsController settings; // NEU
+  final UnreadChatsController unreadChats; // NEU
   const BottomMenuShell({
     super.key,
     required this.session,
     required this.settings, // NEU
+    required this.unreadChats, // NEU
   });
 
   @override
@@ -322,46 +432,62 @@ class _BottomMenuShellState extends State<BottomMenuShell> {
 
   @override
   Widget build(BuildContext context) {
-    final isSeller = widget.session.isSeller; // NEU
+    final isSeller = widget.session.isSeller;
 
-    // NEU: Gemeinsames IndexedStack mit SettingsPage als eigener Seite für beide Rollen
-    final pages = <Widget>[
-      MessengerPage(session: widget.session, settings: widget.settings), // GEÄNDERT
-      if (isSeller) const ExcelListPage(), // GEÄNDERT: Nur für Verkäufer im Stack
-      SettingsPage(session: widget.session, settings: widget.settings), // NEU: Eigener Tab
-    ];
+    return AnimatedBuilder( // NEU: Reagiert auf Unread-Änderungen im Tab
+      animation: widget.unreadChats,
+      builder: (context, _) {
+        final safeIndex = _selectedIndex.clamp(0, isSeller ? 2 : 1);
 
-    final destinations = <NavigationDestination>[
-      const NavigationDestination(
-        icon: Icon(Icons.chat_bubble_outline),
-        selectedIcon: Icon(Icons.chat_bubble),
-        label: 'Messenger',
-      ),
-      if (isSeller) // GEÄNDERT
-        const NavigationDestination(
-          icon: Icon(Icons.table_chart_outlined),
-          selectedIcon: Icon(Icons.table_chart),
-          label: 'Liste',
-        ),
-      const NavigationDestination(
-        icon: Icon(Icons.settings_outlined), // NEU
-        selectedIcon: Icon(Icons.settings), // NEU
-        label: 'Einstellungen', // NEU
-      ),
-    ];
+        final pages = <Widget>[
+          MessengerPage(
+            session: widget.session,
+            settings: widget.settings,
+            unreadChats: widget.unreadChats, // NEU
+            isActiveTab: safeIndex == 0, // NEU
+          ),
+          if (isSeller) const ExcelListPage(),
+          SettingsPage(session: widget.session, settings: widget.settings),
+        ];
 
-    final safeIndex = _selectedIndex.clamp(0, pages.length - 1); // NEU: Schutz vor Out-of-Range
+        final destinations = <NavigationDestination>[
+          NavigationDestination(
+            icon: _buildUnreadDotIcon(
+              Icons.chat_bubble_outline,
+              showDot: widget.unreadChats.hasUnread,
+            ),
+            selectedIcon: _buildUnreadDotIcon(
+              Icons.chat_bubble,
+              showDot: widget.unreadChats.hasUnread,
+            ),
+            label: 'Messenger',
+          ),
+          if (isSeller)
+            const NavigationDestination(
+              icon: Icon(Icons.table_chart_outlined),
+              selectedIcon: Icon(Icons.table_chart),
+              label: 'Liste',
+            ),
+          const NavigationDestination(
+            icon: Icon(Icons.settings_outlined),
+            selectedIcon: Icon(Icons.settings),
+            label: 'Einstellungen',
+          ),
+        ];
 
-    return Scaffold(
-      body: IndexedStack(
-        index: safeIndex, // GEÄNDERT
-        children: pages,
-      ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: safeIndex, // GEÄNDERT
-        onDestinationSelected: (index) => setState(() => _selectedIndex = index),
-        destinations: destinations,
-      ),
+        return Scaffold(
+          body: IndexedStack(
+            index: safeIndex,
+            children: pages,
+          ),
+          bottomNavigationBar: NavigationBar(
+            selectedIndex: safeIndex,
+            onDestinationSelected: (index) =>
+                setState(() => _selectedIndex = index),
+            destinations: destinations,
+          ),
+        );
+      },
     );
   }
 }
@@ -585,12 +711,17 @@ class _SettingsPageState extends State<SettingsPage> {
 }
 
 class MessengerPage extends StatefulWidget {
-  final UserSession session; // GEÄNDERT
-  final AppSettingsController settings; // NEU
+  final UserSession session;
+  final AppSettingsController settings;
+  final UnreadChatsController unreadChats;
+  final bool isActiveTab;
+
   const MessengerPage({
     super.key,
-    required this.session, // GEÄNDERT
-    required this.settings, // NEU
+    required this.session,
+    required this.settings,
+    required this.unreadChats,
+    required this.isActiveTab,
   });
 
   @override
@@ -601,180 +732,194 @@ class _MessengerPageState extends State<MessengerPage> {
   final _msgCtrl = TextEditingController();
 
   final _stream = supabase
-    .from('Messengerapp_Chat')
-    .stream(primaryKey: ['id'])
-    .order('created_at', ascending: true);
+      .from('Messengerapp_Chat')
+      .stream(primaryKey: ['id'])
+      .order('created_at', ascending: true);
 
-  List<String> _partners = []; // NEU: Isolierte Chatpartner des aktuellen Users
-  String? _selectedPartner; // NEU: Aktuell geöffneter 1:1-Chat
-  bool _loadingPartners = true; // NEU
-  final Set<String> _notifiedMessageKeys = {}; // NEU: Deduplizierung für lokale Push-Hinweise
+  List<String> _partners = [];
+  String? _selectedPartner;
+  bool _loadingPartners = true;
 
   @override
-  void initState() { // NEU
-    super.initState(); // NEU
-    _loadPartners(); // NEU: Partner beim Start laden
-  } // NEU
-
-  Future<void> _loadPartners() async { // NEU: Multi-Tenant-Filter für Chatpartner
-    setState(() => _loadingPartners = true); // NEU
-    try { // NEU
-      if (widget.session.isSeller) { // NEU
-        final rows = await supabase // NEU: Nur eigene Käufer des Verkäufers laden
-            .from('Messengerapp_Login') // NEU
-            .select('Name') // NEU
-            .eq('rolle', 'kaeufer') // NEU
-            .eq('erstellt_von', widget.session.name) // NEU
-            .order('Name', ascending: true); // NEU
-
-        final names = rows // NEU
-            .map((r) => (r['Name'] ?? '').toString()) // NEU
-            .where((n) => n.isNotEmpty) // NEU
-            .toList(); // NEU
-
-        if (!mounted) return; // NEU
-        setState(() { // NEU
-          _partners = names; // NEU
-          if (_selectedPartner != null && !names.contains(_selectedPartner)) { // NEU
-            _selectedPartner = null; // NEU
-          } // NEU
-          _selectedPartner ??= names.isNotEmpty ? names.first : null; // NEU
-        }); // NEU
-      } else { // NEU
-        final seller = widget.session.createdBy; // NEU: Käufer sieht nur seinen Verkäufer
-        if (!mounted) return; // NEU
-        setState(() { // NEU
-          _partners = (seller != null && seller.isNotEmpty) ? [seller] : []; // NEU
-          _selectedPartner = _partners.isNotEmpty ? _partners.first : null; // NEU
-        }); // NEU
-      } // NEU
-    } catch (e) { // NEU
-      if (!mounted) return; // NEU
-      ScaffoldMessenger.of(context).showSnackBar( // NEU
-        SnackBar(content: Text('Chats konnten nicht geladen werden: $e')), // NEU
-      ); // NEU
-    } finally { // NEU
-      if (mounted) setState(() => _loadingPartners = false); // NEU
-    } // NEU
-  } // NEU
-
-  Future<void> _showAddBuyerDialog() async { // NEU: Verkäufer legt Käufer mit erstellt_von an
-    if (!widget.session.isSeller) return; // NEU
-
-    final nameCtrl = TextEditingController(); // NEU
-    final passCtrl = TextEditingController(); // NEU
-    String? dialogError; // NEU
-    String? createdBuyerName; // NEU: Sicherer Zwischenspeicher vor dispose()
-
-    final created = await showDialog<bool>( // NEU
-      context: context, // NEU
-      builder: (context) => StatefulBuilder( // NEU
-        builder: (dialogContext, setDialogState) => AlertDialog( // NEU
-          title: const Text('Käufer hinzufügen'), // NEU
-          content: Column( // NEU
-            mainAxisSize: MainAxisSize.min, // NEU
-            children: [ // NEU
-              TextField( // NEU
-                controller: nameCtrl, // NEU
-                decoration: const InputDecoration(labelText: 'Käufer-Name'), // NEU
-              ), // NEU
-              const SizedBox(height: 10), // NEU
-              TextField( // NEU
-                controller: passCtrl, // NEU
-                obscureText: true, // NEU
-                decoration: const InputDecoration(labelText: 'Passwort'), // NEU
-              ), // NEU
-              if (dialogError != null) ...[ // NEU
-                const SizedBox(height: 8), // NEU
-                Text(dialogError!, style: const TextStyle(color: Colors.red)), // NEU
-              ], // NEU
-            ], // NEU
-          ), // NEU
-          actions: [ // NEU
-            TextButton( // NEU
-              onPressed: () => Navigator.pop(dialogContext, false), // NEU
-              child: const Text('Abbrechen'), // NEU
-            ), // NEU
-            FilledButton( // NEU
-              onPressed: () async { // NEU
-                final buyerName = nameCtrl.text.trim(); // NEU
-                final buyerPass = passCtrl.text.trim(); // NEU
-                if (buyerName.isEmpty || buyerPass.isEmpty) { // NEU
-                  setDialogState(() => dialogError = 'Bitte Name und Passwort angeben.'); // NEU
-                  return; // NEU
-                } // NEU
-
-                try { // NEU
-                  final existing = await supabase // NEU
-                      .from('Messengerapp_Login') // NEU
-                      .select('Name') // NEU
-                      .eq('Name', buyerName) // NEU
-                      .maybeSingle(); // NEU
-                  
-                  if (!dialogContext.mounted) return; // NEU: Passender Context-Check
-                  if (existing != null) { // NEU
-                    setDialogState(() => dialogError = 'Name existiert bereits.'); // NEU
-                    return; // NEU
-                  } // NEU
-
-                  await supabase.from('Messengerapp_Login').insert({ // NEU
-                    'Name': buyerName, // NEU
-                    'Passwort': buyerPass, // NEU
-                    'rolle': 'kaeufer', // NEU: Rolle fest auf Käufer gesetzt
-                    'erstellt_von': widget.session.name, // NEU: Bindung an aktuellen Verkäufer
-                  }); // NEU
-
-                  createdBuyerName = buyerName;
-                  if (dialogContext.mounted) Navigator.pop(dialogContext, true); // GEÄNDERT
-                } catch (e) { // NEU
-                  setDialogState(() => dialogError = 'Fehler: $e'); // NEU
-                } // NEU
-              }, // NEU
-              child: const Text('Anlegen'), // NEU
-            ), // NEU
-          ], // NEU
-        ), // NEU
-      ), // NEU
-    ); // NEU
-
-    nameCtrl.dispose(); // NEU
-    passCtrl.dispose(); // NEU
-
-    final buyerName = createdBuyerName; // NEU: Lokale Kopie für Dart-Flow-Analyse
-    if (created == true && mounted && buyerName != null) { // GEÄNDERT
-      await _loadPartners(); // NEU
-      if (!mounted) return; // NEU: Nach await erneut prüfen
-      setState(() { // NEU
-        if (_partners.contains(buyerName)) { // GEÄNDERT
-          _selectedPartner = buyerName; // GEÄNDERT: Direkt in den neuen Chat wechseln
-        } // NEU
-      }); // NEU
-    } /// NEU
-  }// NEU
-
-  void _logout() { // NEU: Zurück zum LoginGate
-    Navigator.of(context).pushAndRemoveUntil( // NEU
-      MaterialPageRoute(builder: (_) => LoginGate(settings: widget.settings)), // GEÄNDERT
-      (_) => false, // NEU
-    ); // NEU
+  void initState() {
+    super.initState();
+    _loadPartners();
   }
 
-  // NEU: Optionaler Hook für GitHub-Actions-Dispatch (besser über Supabase Edge Function statt Client-PAT)
+  Future<void> _loadPartners() async {
+    setState(() => _loadingPartners = true);
+    try {
+      if (widget.session.isSeller) {
+        final rows = await supabase
+            .from('Messengerapp_Login')
+            .select('Name')
+            .eq('rolle', 'kaeufer')
+            .eq('erstellt_von', widget.session.name)
+            .order('Name', ascending: true);
+
+        final names = rows
+            .map((r) => (r['Name'] ?? '').toString())
+            .where((n) => n.isNotEmpty)
+            .toList();
+
+        if (!mounted) return;
+        setState(() {
+          _partners = names;
+          if (_selectedPartner != null && !names.contains(_selectedPartner)) {
+            _selectedPartner = null;
+          }
+          _selectedPartner ??= names.isNotEmpty ? names.first : null;
+        });
+        if (widget.isActiveTab && _selectedPartner != null) {
+          widget.unreadChats.markRead(_selectedPartner);
+        }
+      } else {
+        final seller = widget.session.createdBy;
+        if (!mounted) return;
+        setState(() {
+          _partners = (seller != null && seller.isNotEmpty) ? [seller] : [];
+          _selectedPartner = _partners.isNotEmpty ? _partners.first : null;
+        });
+        if (widget.isActiveTab && _selectedPartner != null) {
+          widget.unreadChats.markRead(_selectedPartner);
+        }
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Chats konnten nicht geladen werden: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _loadingPartners = false);
+    }
+  }
+
+  Future<void> _showAddBuyerDialog() async {
+    if (!widget.session.isSeller) return;
+
+    final nameCtrl = TextEditingController();
+    final passCtrl = TextEditingController();
+    String? dialogError;
+    String? createdBuyerName;
+
+    final created = await showDialog<bool>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
+          title: const Text('Käufer hinzufügen'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: nameCtrl,
+                decoration: const InputDecoration(labelText: 'Käufer-Name'),
+              ),
+              const SizedBox(height: 10),
+              TextField(
+                controller: passCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: 'Passwort'),
+              ),
+              if (dialogError != null) ...[
+                const SizedBox(height: 8),
+                Text(dialogError!, style: const TextStyle(color: Colors.red)),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Abbrechen'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final buyerName = nameCtrl.text.trim();
+                final buyerPass = passCtrl.text.trim();
+                if (buyerName.isEmpty || buyerPass.isEmpty) {
+                  setDialogState(
+                    () => dialogError = 'Bitte Name und Passwort angeben.',
+                  );
+                  return;
+                }
+
+                try {
+                  final existing = await supabase
+                      .from('Messengerapp_Login')
+                      .select('Name')
+                      .eq('Name', buyerName)
+                      .maybeSingle();
+
+                  if (!dialogContext.mounted) return;
+                  if (existing != null) {
+                    setDialogState(() => dialogError = 'Name existiert bereits.');
+                    return;
+                  }
+
+                  await supabase.from('Messengerapp_Login').insert({
+                    'Name': buyerName,
+                    'Passwort': buyerPass,
+                    'rolle': 'kaeufer',
+                    'erstellt_von': widget.session.name,
+                  });
+
+                  createdBuyerName = buyerName;
+                  if (dialogContext.mounted) Navigator.pop(dialogContext, true);
+                } catch (e) {
+                  setDialogState(() => dialogError = 'Fehler: $e');
+                }
+              },
+              child: const Text('Anlegen'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    nameCtrl.dispose();
+    passCtrl.dispose();
+
+    final buyerName = createdBuyerName;
+    if (created == true && mounted && buyerName != null) {
+      await _loadPartners();
+      if (!mounted) return;
+      setState(() {
+        if (_partners.contains(buyerName)) {
+          _selectedPartner = buyerName;
+        }
+      });
+      widget.unreadChats.markRead(buyerName);
+    }
+  }
+
+  void _logout() {
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute(
+        builder: (_) => LoginGate(
+          settings: widget.settings,
+          unreadChats: widget.unreadChats,
+        ),
+      ),
+      (_) => false,
+    );
+  }
+
   Future<void> _notifyGitHubWorkflowStub({
     required String recipient,
     required String chatId,
   }) async {
     if (!widget.settings.pushEnabled) return;
-    debugPrint('Push hook (GitHub workflow stub): recipient=$recipient chatId=$chatId');
+    debugPrint(
+      'Push hook (GitHub workflow stub): recipient=$recipient chatId=$chatId',
+    );
   }
 
   Future<void> _sendMessage() async {
-    final partner = _selectedPartner; // NEU: Aktiver Chatpartner erforderlich
-    if (partner == null || partner.isEmpty) { // NEU
-      ScaffoldMessenger.of(context).showSnackBar( // NEU
-        const SnackBar(content: Text('Bitte zuerst einen Chatpartner auswählen.')), // NEU
-      ); // NEU
-      return; // NEU
+    final partner = _selectedPartner;
+    if (partner == null || partner.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Bitte zuerst einen Chatpartner auswählen.')),
+      );
+      return;
     }
 
     final text = _msgCtrl.text.trim();
@@ -783,22 +928,24 @@ class _MessengerPageState extends State<MessengerPage> {
     if (text.length > 4000) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Nachricht ist zu lang (max. 4000 Zeichen).')),
+        const SnackBar(
+          content: Text('Nachricht ist zu lang (max. 4000 Zeichen).'),
+        ),
       );
       return;
     }
 
-    final me = widget.session.name; // NEU
+    final me = widget.session.name;
     final chatId = buildChatId(me, partner);
 
     try {
       await supabase.from('Messengerapp_Chat').insert({
-        'Name': me, // GEÄNDERT
-        'Empfaenger': partner, // NEU: Zielperson speichern
-        'chat_id': chatId, // NEU: 1:1-Chat-Schlüssel speichern
+        'Name': me,
+        'Empfaenger': partner,
+        'chat_id': chatId,
         'Nachricht': text,
       });
-      await _notifyGitHubWorkflowStub(recipient: partner, chatId: chatId); // NEU
+      await _notifyGitHubWorkflowStub(recipient: partner, chatId: chatId);
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -807,219 +954,188 @@ class _MessengerPageState extends State<MessengerPage> {
     }
   }
 
-// GEÄNDERT: Saubere Signatur (ohne Tippfehler) für eingehende Browser-Pushs
-  void _triggerLocalPushForIncoming(
-    List<Map<String, dynamic>> chatMessages,
-    String me,
-  ) {
-    if (!widget.settings.pushEnabled || chatMessages.isEmpty) return;
-    final latest = chatMessages.last;
-    final sender = (latest['Name'] ?? '').toString().trim();
-    final currentUser = me.trim();
-    if (sender.isEmpty || sender == currentUser) return;
-
-    final receiver = (latest['Empfaenger'] ?? latest['empfaenger'] ?? '')
-        .toString()
-        .trim();
-    if (receiver.isNotEmpty && receiver != currentUser) return;
-    
-    final rawId = latest['id']?.toString() ?? '';
-    final createdAt = (latest['created_at'] ?? '').toString();
-    final content = (latest['Nachricht'] ?? latest['text'] ?? '').toString();
-    final key = rawId.isNotEmpty
-        ? 'id:$rawId'
-        : 'ts:$createdAt|from:$sender|len:${content.length}';
-    
-    if (_notifiedMessageKeys.contains(key)) return;
-    _notifiedMessageKeys.add(key);
-
-    Future<void>.microtask(() async {
-      await showWebPushNotification(
-        title: 'Messenger',
-        body: 'Nachricht erhalten',
-      );
-    });
-  }
-
   @override
   void dispose() {
     _msgCtrl.dispose();
     super.dispose();
   }
 
+  List<Map<String, dynamic>> _castRows(Object? data) { // NEU: Muss direkt IN _MessengerPageState liegen
+    if (data is! List) return const <Map<String, dynamic>>[]; // NEU
+    return data // NEU
+        .whereType<Map<String, dynamic>>() // NEU: Dein strikter Filter
+        .map((e) => Map<String, dynamic>.from(e)) // NEU
+        .toList(); // NEU
+  } // NEU
+
   @override
   Widget build(BuildContext context) {
-    final me = widget.session.name; // NEU
-    final partner = _selectedPartner; // NEU
-    final activeChatId = partner == null ? null : buildChatId(me, partner); // NEU
-    
+    final me = widget.session.name;
+    final partner = _selectedPartner;
+    final activeChatId = partner == null ? null : buildChatId(me, partner);
+
     return Scaffold(
       appBar: AppBar(
-        title: Text( // GEÄNDERT: Zeigt aktives 1:1-Gespräch
-          partner == null ? 'Messenger ($me)' : '$me ↔ $partner', // NEU
+        title: Text(
+          partner == null ? 'Messenger ($me)' : '$me ↔ $partner',
         ),
-        actions: [ // NEU: Käufer anlegen & Logout
-          if (widget.session.isSeller) // NEU
-            IconButton( // NEU
-              onPressed: _showAddBuyerDialog, // NEU
-              icon: const Icon(Icons.person_add), // NEU
-              tooltip: 'Käufer hinzufügen', // NEU
-            ), // NEU
-          IconButton( // NEU
-            onPressed: _logout, // NEU
-            icon: const Icon(Icons.logout), // NEU
-            tooltip: 'Abmelden', // NEU
-          ), // NEU
-        ], // NEU
+        actions: [
+          if (widget.session.isSeller)
+            IconButton(
+              onPressed: _showAddBuyerDialog,
+              icon: const Icon(Icons.person_add),
+              tooltip: 'Käufer hinzufügen',
+            ),
+          IconButton(
+            onPressed: _logout,
+            icon: const Icon(Icons.logout),
+            tooltip: 'Abmelden',
+          ),
+        ],
       ),
       body: Column(
         children: [
-          Container( // NEU: Horizontale Chat-Auswahlleiste
-            width: double.infinity, // NEU
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8), // NEU
-            decoration: BoxDecoration( // NEU
-              color: Theme.of(context).colorScheme.surfaceContainerLow, // NEU
-              border: Border( // NEU
-                bottom: BorderSide(color: Theme.of(context).dividerColor), // NEU
-              ), // NEU
-            ), // NEU
-            child: _loadingPartners // NEU
-                ? const SizedBox( // NEU
-                    height: 36, // NEU
-                    child: Align( // NEU
-                      alignment: Alignment.centerLeft, // NEU
-                      child: CircularProgressIndicator(strokeWidth: 2), // NEU
-                    ), // NEU
-                  ) // NEU
-                : _partners.isEmpty // NEU
-                    ? const Text('Noch keine Chatpartner zugewiesen.') // NEU
-                    : SingleChildScrollView( // NEU
-                        scrollDirection: Axis.horizontal, // NEU
-                        child: Row( // NEU
-                          children: _partners.map((p) { // NEU
-                            final selected = p == _selectedPartner; // NEU
-                            return Padding( // NEU
-                              padding: const EdgeInsets.only(right: 8), // NEU
-                              child: ChoiceChip( // NEU
-                                label: Text(p), // NEU
-                                selected: selected, // NEU
-                                onSelected: (_) => setState(() => _selectedPartner = p), // NEU
-                              ), // NEU
-                            ); // NEU
-                          }).toList(), // NEU
-                        ), // NEU
-                      ), // NEU
-          ),
-          Expanded(
-            child: activeChatId == null // NEU: Guard wenn kein Partner gewählt ist
-                ? const Center(child: Text('Kein Chat ausgewählt.')) // NEU
-                : StreamBuilder(
-                  stream: _stream,
-                  builder: (context, snapshot) {
-                    if (snapshot.hasError) {
-                      return Center(child: Text('Fehler: ${snapshot.error}'));
-                    }
-                    if (!snapshot.hasData) {
-                      return const Center(child: CircularProgressIndicator());
-                    }
-                    final messages = snapshot.data!.where((msg) { // GEÄNDERT: Filtert auf aktiven 1:1-Chat
-                        final chatId = (msg['chat_id'] ?? '').toString(); // NEU
-                        final sender = (msg['Name'] ?? '').toString(); // NEU
-                        final receiver = (msg['Empfaenger'] ?? '').toString(); // NEU
-
-                        final matchesChatId = chatId == activeChatId; // NEU
-                        final matchesPair = (sender == me && receiver == partner) || // NEU
-                            (sender == partner && receiver == me); // NEU
-                        return matchesChatId || (chatId.isEmpty && matchesPair); // NEU
-                    }).toList(); // NEU
-
-                    // NEU: Lokaler Push-Hinweis bei neuer eingehender Nachricht
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      _triggerLocalPushForIncoming(messages, me);
-                    });
-
-                    if (messages.isEmpty) {
-                      return const Center(child: Text('Noch keine Nachrichten.'));
-                    }
-
-                    return ListView.builder(
-                        padding: const EdgeInsets.all(12),
-                        itemCount: messages.length,
-                        itemBuilder: (context, i) {
-                          final msg = messages[i];
-                          final sender = (msg['Name'] ?? 'Unbekannt').toString(); // GEÄNDERT: Nutzt me statt widget.currentUser
-                          final content = (msg['Nachricht'] ?? '').toString();
-                          final isMe = sender == me; // GEÄNDERT
-                          return Align(
-                            alignment:
-                                isMe ? Alignment.centerRight : Alignment.centerLeft,
-                            child: Container(
-                              constraints: BoxConstraints(
-                                maxWidth: MediaQuery.of(context).size.width * 0.75,
-                                minWidth: 80,
-                              ),
-                              child: Container(
-                                margin: const EdgeInsets.symmetric(vertical: 4),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 10,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: isMe
-                                      ? Theme.of(context).colorScheme.primaryContainer
-                                      : Theme.of(context)
-                                          .colorScheme
-                                          .surfaceContainerHighest,
-                                  borderRadius: BorderRadius.circular(12),
-                                ),
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      sender,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .labelSmall
-                                          ?.copyWith(fontWeight: FontWeight.bold),
-                                    ),
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      content.isEmpty ? '(leere Nachricht)' : content,
-                                      softWrap: true,
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      );
-                    },
+          AnimatedBuilder(
+            animation: widget.unreadChats,
+            builder: (context, _) {
+              return Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.surfaceContainerLow,
+                  border: Border(
+                    bottom: BorderSide(color: Theme.of(context).dividerColor),
                   ),
+                ),
+                child: _loadingPartners
+                    ? const SizedBox(
+                        height: 36,
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      )
+                    : _partners.isEmpty
+                        ? const Text('Noch keine Chatpartner zugewiesen.')
+                        : SingleChildScrollView(
+                            scrollDirection: Axis.horizontal,
+                            child: Row(
+                              children: _partners.map((p) {
+                                final selected = p == _selectedPartner;
+                                final unread = widget.unreadChats.isUnread(p);
+                                return Padding(
+                                  padding: const EdgeInsets.only(right: 8),
+                                  child: ChoiceChip(
+                                    label: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(p),
+                                        if (unread) ...[
+                                          const SizedBox(width: 6),
+                                          Container(
+                                            width: 8,
+                                            height: 8,
+                                            decoration: const BoxDecoration(
+                                              color: Colors.redAccent,
+                                              shape: BoxShape.circle,
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                    selected: selected,
+                                    onSelected: (_) {
+                                      setState(() => _selectedPartner = p);
+                                      widget.unreadChats.markRead(p);
+                                    },
+                                  ),
+                                );
+                              }).toList(),
+                            ),
+                          ),
+              );
+            },
           ),
+          Expanded( // NEU: Nachrichtenbereich unter der Chip-Leiste
+            child: StreamBuilder<List>( // GEÄNDERT: Kompatibel mit deinem Stream-Typ
+              stream: _stream, // GEÄNDERT
+              builder: (context, snapshot) { // GEÄNDERT
+                final rows = _castRows(snapshot.data); // GEÄNDERT: Cast statt List<dynamic>
+
+                WidgetsBinding.instance.addPostFrameCallback((_) { // NEU: Unread-State nach Frame aktualisieren
+                  if (!mounted) return; // NEU
+                  widget.unreadChats.handleIncomingMessages( // NEU
+                    rows, // NEU
+                    currentUser: me, // NEU
+                    activePartner: _selectedPartner, // NEU
+                    isMessengerTabActive: widget.isActiveTab, // NEU
+                  ); // NEU
+                  if (widget.isActiveTab && _selectedPartner != null) { // NEU
+                    widget.unreadChats.markRead(_selectedPartner); // NEU
+                  } // NEU
+                }); // NEU
+
+                if (activeChatId == null) { // NEU: Fallback ohne ausgewählten Chat
+                  return const Center(child: Text('Kein Chat ausgewählt.')); // NEU
+                } // NEU
+
+                final chatRows = rows // NEU: Filter auf aktiven 1:1-Chat
+                    .where((r) => (r['chat_id'] ?? '').toString() == activeChatId) // NEU
+                    .toList(); // NEU
+
+                return ListView.builder( // NEU: Nachrichtenliste
+                  padding: const EdgeInsets.all(12), // NEU
+                  itemCount: chatRows.length, // NEU
+                  itemBuilder: (context, index) { // NEU
+                    final r = chatRows[index]; // NEU
+                    final sender = (r['Name'] ?? '').toString(); // NEU
+                    final text = (r['Nachricht'] ?? '').toString(); // NEU
+                    return Align( // NEU
+                      alignment: sender == me // NEU
+                          ? Alignment.centerRight // NEU
+                          : Alignment.centerLeft, // NEU
+                      child: Container( // NEU
+                        margin: const EdgeInsets.symmetric(vertical: 4), // NEU
+                        padding: const EdgeInsets.symmetric( // NEU
+                          horizontal: 12, // NEU
+                          vertical: 8, // NEU
+                        ), // NEU
+                        decoration: BoxDecoration( // NEU
+                          color: sender == me // NEU
+                              ? Theme.of(context).colorScheme.primaryContainer // NEU
+                              : Theme.of(context) // NEU
+                                  .colorScheme // NEU
+                                  .surfaceContainerHigh, // NEU
+                          borderRadius: BorderRadius.circular(12), // NEU
+                        ), // NEU
+                        child: Text(text), // NEU
+                      ), // NEU
+                    ); // NEU
+                  }, // NEU
+                ); // NEU
+              }, // GEÄNDERT
+            ), // GEÄNDERT
+          ), // NEU
+// Kontext danach: SafeArea mit TextField und Senden-Button
           SafeArea(
+            top: false,
             child: Padding(
-              padding: const EdgeInsets.all(8),
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
               child: Row(
                 children: [
                   Expanded(
                     child: TextField(
                       controller: _msgCtrl,
-                      enabled: partner != null, // NEU: Senden nur mit gewähltem Partner
                       decoration: const InputDecoration(
                         hintText: 'Nachricht schreiben...',
                         border: OutlineInputBorder(),
-                        isDense: true,
                       ),
                       onSubmitted: (_) => _sendMessage(),
                     ),
                   ),
                   const SizedBox(width: 8),
                   IconButton.filled(
-                    onPressed: partner == null ? null : _sendMessage, // GEÄNDERT
+                    onPressed: _sendMessage,
                     icon: const Icon(Icons.send),
                   ),
                 ],
@@ -1030,4 +1146,4 @@ class _MessengerPageState extends State<MessengerPage> {
       ),
     );
   }
-} 
+}
