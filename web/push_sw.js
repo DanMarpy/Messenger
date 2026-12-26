@@ -23,11 +23,11 @@ self.addEventListener('push', function (event) {
 
   event.waitUntil(
     clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
-      const hasFocusedClient = clientList.some(
-        (client) => client.visibilityState === 'visible' && client.focused
+      const hasVisibleClient = clientList.some(
+        (client) => client.visibilityState === 'visible'
       );
 
-      if (hasFocusedClient) {
+      if (hasVisibleClient) {
         return;
       }
 
