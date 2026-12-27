@@ -317,44 +317,24 @@ class _LoginGateState extends State<LoginGate> {
     });
 
     try {
-      Map<String, dynamic> row; // NEU: Speichert Login-Datensatz inkl. Rolle
+      if (isRegister) {// NEU: Selbstregistrierung als Verkäufer blockieren
+        setState(() => _error = 'Die Registrierung als Verkäufer ist deaktiviert.'); // NEU
+        return; // NEU
+      } // NEU
 
-      if (isRegister) {
-        final existing = await supabase // NEU: Doppelte Namen verhindern
-            .from('Messengerapp_Login') // NEU
-            .select('Name') // NEU
-            .eq('Name', name) // NEU
-            .maybeSingle(); // NEU
+      final res = await supabase
+          .from('Messengerapp_Login')
+          .select()
+          .eq('Name', name)
+          .eq('Passwort', pass)
+          .maybeSingle();
 
-        if (existing != null) { // NEU
-          setState(() => _error = 'Dieser Name ist bereits vergeben.'); // NEU
-          return; // NEU
-        } // NEU
-
-        row = await supabase // GEÄNDERT: Registrierung legt explizit Verkäufer an
-            .from('Messengerapp_Login')
-            .insert({
-              'Name': name,
-              'Passwort': pass,
-              'rolle': 'verkaeufer', // NEU
-              'erstellt_von': null, // NEU
-            })
-            .select() // NEU
-            .single(); // NEU
-      } else {
-        final res = await supabase
-            .from('Messengerapp_Login')
-            .select()
-            .eq('Name', name)
-            .eq('Passwort', pass)
-            .maybeSingle();
-
-        if (res == null) {
+      if (res == null) {
           setState(() => _error = 'Name oder Passwort falsch.');
           return;
-        }
-        row = res; // NEU
       }
+
+      final row = res; // NEU
 
       final session = UserSession( // NEU: Session-Objekt aus DB-Zeile bauen
         name: (row['Name'] ?? name).toString(), // NEU
@@ -424,22 +404,12 @@ class _LoginGateState extends State<LoginGate> {
                 if (_loading)
                   const CircularProgressIndicator()
                 else
-                  Row(
-                    children: [
-                      Expanded(
-                        child: FilledButton(
-                          onPressed: () => _submit(isRegister: false),
-                          child: const Text('Login'),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: OutlinedButton(
-                          onPressed: () => _submit(isRegister: true),
-                          child: const Text('Verkäufer-Registrierung'), // GEÄNDERT: Klarere Beschriftung
-                        ),
-                      ),
-                    ],
+                  SizedBox( // GEÄNDERT: Nur noch Login-Button statt Row mit Registrierung
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: () => _submit(isRegister: false),
+                      child: const Text('Login'),
+                    ),
                   ),
               ],
             ),
