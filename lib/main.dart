@@ -115,64 +115,101 @@ class AppSettingsController extends ChangeNotifier {
 
 // NEU: Verwaltet ungelesene Chats im RAM (für Tab-Punkt & ChoiceChip-Punkt)
 class UnreadChatsController extends ChangeNotifier {
-  final Set<String> _unreadSenders = <String>{};
-  final Set<String> _seenMessageKeys = <String>{};
-  bool _initializedOnce = false;
+  final Set<String> _unreadPartners = <String>{}; // Bestehend
+  final Set<String> _seenMessageKeys = <String>{}; // Bestehend
+  bool _initializedOnce = false; // NEU: Verhindert Punkte beim allerersten Snapshot
+  String? _boundUser; // NEU: Aktiver Benutzer für den lokalen Stand
+  final Map<String, String> _lastReadWatermarkByChat = <String, String>{}; // NEU: chatId -> letzter Stand
 
-  bool get hasUnread => _unreadSenders.isNotEmpty;
+  bool isUnread(String partner) => _unreadPartners.contains(partner); // Bestehend
+  bool get hasUnread => _unreadPartners.isNotEmpty; // NEU: Für den roten Punkt am Messenger-Tab
 
-  bool isUnread(String userName) => _unreadSenders.contains(userName.trim());
+  void bindUser(String userName) { // NEU: Beim Login aufrufen
+    if (_boundUser == userName) return; // NEU
+    _boundUser = userName; // NEU
+    _unreadPartners.clear(); // NEU
+    _seenMessageKeys.clear(); // NEU
+    _lastReadWatermarkByChat.clear(); // NEU
+    _initializedOnce = false; // NEU
+    notifyListeners(); // NEU
+  } // NEU
 
-  void markRead(String? userName) {
-    final key = (userName ?? '').trim();
-    if (key.isEmpty) return;
-    if (_unreadSenders.remove(key)) {
-      notifyListeners();
-    }
-  }
+  void markRead(String? partner, {String? currentUser, String? watermark}) { // GEÄNDERT: Speichert Wasserstand mit
+    if (partner == null || partner.isEmpty) return; // Bestehend
+    final removed = _unreadPartners.remove(partner); // Bestehend
+    if (currentUser != null && currentUser.isNotEmpty) { // NEU
+      final chatId = buildChatId(currentUser, partner); // NEU
+      if (watermark != null && watermark.isNotEmpty) { // NEU
+        _lastReadWatermarkByChat[chatId] = watermark; // NEU
+      } // NEU
+    } // NEU
+    if (removed) notifyListeners(); // Bestehend
+  } // GEÄNDERT
+
+  String _messageWatermark(Map<String, dynamic> row) { // NEU: Sortierbarer Stand (created_at oder id)
+    final createdAt = (row['created_at'] ?? '').toString(); // NEU
+    final id = (row['id'] ?? '').toString(); // NEU
+    return '$createdAt|$id'; // NEU
+  } // NEU
 
   void handleIncomingMessages(
-    List<Map<String, dynamic>> messages, {
+    List<Map<String, dynamic>> rows, {
     required String currentUser,
     required String? activePartner,
     required bool isMessengerTabActive,
   }) {
-    final me = currentUser.trim();
-    if (me.isEmpty) return;
+    bindUser(currentUser);
 
     // Beim allerersten Stream-Snapshot nur Keys merken, damit alte Chats
     // nach einem Reload nicht alle sofort als "neu" aufleuchten.
-    if (!_initializedOnce) {
-      _initializedOnce = true;
-      for (final row in messages) {
-        final key = _messageKey(row);
-        if (key != null) _seenMessageKeys.add(key);
-      }
-      return;
-    }
+    if (!_initializedOnce) { // NEU
+      for (final r in rows) { // NEU
+        final sender = (r['Name'] ?? '').toString(); // NEU
+        final recipient = (r['Empfaenger'] ?? '').toString(); // NEU
+        final partner = sender == currentUser ? recipient : sender; // NEU
+        if (partner.isEmpty || partner == currentUser) continue; // NEU
+        final chatId = (r['chat_id'] ?? '').toString().isNotEmpty // NEU
+            ? (r['chat_id'] ?? '').toString() // NEU
+            : buildChatId(currentUser, partner); // NEU
+        final wm = _messageWatermark(r); // NEU
+        final prev = _lastReadWatermarkByChat[chatId]; // NEU
+        if (prev == null || wm.compareTo(prev) > 0) { // NEU
+          _lastReadWatermarkByChat[chatId] = wm; // NEU
+        } // NEU
+        final key = _messageKey(r); // GEÄNDERT: Nutzt _messageKey statt doppeltem String-Bau
+        if (key != null) _seenMessageKeys.add(key); // NEU
+      } // NEU
+      _initializedOnce = true; // NEU
+      if (isMessengerTabActive && activePartner != null) { // NEU
+        _unreadPartners.remove(activePartner); // NEU
+      } // NEU
+      notifyListeners(); // NEU
+      return; // NEU
+    } // NEU
 
-    bool changed = false;
-    for (final row in messages) {
-      final sender = (row['Name'] ?? '').toString().trim();
-      if (sender.isEmpty || sender == me) continue;
+    var changed = false; // NEU
+    for (final r in rows) { // Bestehend
+      final sender = (r['Name'] ?? '').toString(); // Bestehend
+      if (sender.isEmpty || sender == currentUser) continue; // Bestehend
 
-      final receiver = (row['Empfaenger'] ?? row['empfaenger'] ?? '')
-          .toString()
-          .trim();
-      if (receiver.isNotEmpty && receiver != me) continue;
+      final chatId = (r['chat_id'] ?? '').toString().isNotEmpty // NEU
+          ? (r['chat_id'] ?? '').toString() // NEU
+          : buildChatId(currentUser, sender); // NEU
+      final wm = _messageWatermark(r); // NEU
+      final key = _messageKey(r) ?? '${r['id']}|${r['created_at']}|$sender'; // GEÄNDERT: Fallback ohne wm im Key
+      if (!_seenMessageKeys.add(key)) continue; // Bestehend
 
-      final key = _messageKey(row);
-      if (key == null || _seenMessageKeys.contains(key)) continue;
-      _seenMessageKeys.add(key);
+      final isCurrentChatOpen = isMessengerTabActive && activePartner == sender; // NEU
+      final lastRead = _lastReadWatermarkByChat[chatId]; // NEU
+      final isNewerThanRead = lastRead == null || wm.compareTo(lastRead) > 0; // NEU
 
-      final viewingThisChat =
-          isMessengerTabActive && (activePartner ?? '').trim() == sender;
-      if (viewingThisChat) {
-        if (_unreadSenders.remove(sender)) changed = true;
-      } else {
-        if (_unreadSenders.add(sender)) changed = true;
-      }
-    }
+      if (isCurrentChatOpen) { // NEU
+        _lastReadWatermarkByChat[chatId] = wm; // NEU
+        if (_unreadPartners.remove(sender)) changed = true; // NEU
+      } else if (isNewerThanRead) { // NEU
+        if (_unreadPartners.add(sender)) changed = true; // NEU
+      } // NEU
+    } // Bestehend
 
     if (changed) notifyListeners();
   }
@@ -1070,9 +1107,24 @@ class _MessengerPageState extends State<MessengerPage> {
                     activePartner: _selectedPartner, // NEU
                     isMessengerTabActive: widget.isActiveTab, // NEU
                   ); // NEU
-                  if (widget.isActiveTab && _selectedPartner != null) { // NEU
-                    widget.unreadChats.markRead(_selectedPartner); // NEU
-                  } // NEU
+                  if (widget.isActiveTab && _selectedPartner != null) {
+                    String? latestWatermark; // NEU: Letzte Nachricht des aktiven Chats merken
+                    if (activeChatId != null) { // NEU
+                      for (final r in rows) { // NEU
+                        if ((r['chat_id'] ?? '').toString() == activeChatId) { // NEU
+                          final wm = '${r['created_at'] ?? ''}|${r['id'] ?? ''}'; // NEU
+                          if (latestWatermark == null || wm.compareTo(latestWatermark) > 0) { // NEU
+                            latestWatermark = wm; // NEU
+                          } // NEU
+                        } // NEU
+                      } // NEU
+                    } // NEU
+                    widget.unreadChats.markRead( // GEÄNDERT
+                      _selectedPartner, // GEÄNDERT
+                      currentUser: me, // NEU
+                      watermark: latestWatermark, // NEU
+                    ); // GEÄNDERT
+                  }
                 }); // NEU
 
                 if (activeChatId == null) { // NEU: Fallback ohne ausgewählten Chat
