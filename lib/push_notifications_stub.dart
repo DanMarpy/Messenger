@@ -3,6 +3,7 @@ Future<bool> requestWebPushPermission() async => false;
 Future<void> showWebPushNotification({
   required String title,
   required String body,
+  String? sender,
 }) async {}
 
 bool isRunningAsPwa() => false;

@@ -2,45 +2,93 @@ import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class ExcelListPage extends StatefulWidget {
-  const ExcelListPage({super.key});
+  final String owner;
+
+  const ExcelListPage({
+    super.key,
+    required this.owner,
+  });
 
   @override
   State<ExcelListPage> createState() => _ExcelListPageState();
 }
 
 class _ExcelListPageState extends State<ExcelListPage> {
+  static const String _tableName = 'Messengerapp_List';
   static final _supabase = Supabase.instance.client;
   final _wareCtrl = TextEditingController();
   final _betragCtrl = TextEditingController();
   final _notizCtrl = TextEditingController();
   String _typ = 'Ausgabe';
+  bool _saving = false;
 
-  final _stream = _supabase
-      .from('excel_liste')
+  late final Stream<List> _stream = _supabase
+      .from('Messengerapp_List')
       .stream(primaryKey: ['id'])
+      .eq('owner', widget.owner)
       .order('created_at', ascending: false);
 
   Future<void> _addEntry() async {
+    final owner = widget.owner.trim();
     final ware = _wareCtrl.text.trim();
     final betragText = _betragCtrl.text.trim().replaceAll(',', '.');
     final betrag = double.tryParse(betragText);
 
-    if (ware.isEmpty || betrag == null) return;
+    if (owner.isEmpty || ware.isEmpty || betrag == null || betrag <= 0) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Bitte Ware und einen Betrag größer als 0 eingeben.'),
+        ),
+      );
+      return;
+    }
 
-    await _supabase.from('excel_liste').insert({
-      'ware': ware,
-      'typ': _typ,
-      'betrag': betrag,
-      'notiz': _notizCtrl.text.trim().isEmpty ? null : _notizCtrl.text.trim(),
-    });
+    setState(() => _saving = true);
+    try {
+      await _supabase.from(_tableName).insert({
+        'owner': owner,
+        'ware': ware,
+        'typ': _typ,
+        'betrag': betrag,
+        'notiz': _notizCtrl.text.trim().isEmpty ? null : _notizCtrl.text.trim(),
+      });
 
-    _wareCtrl.clear();
-    _betragCtrl.clear();
-    _notizCtrl.clear();
+      _wareCtrl.clear();
+      _betragCtrl.clear();
+      _notizCtrl.clear();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Speichern fehlgeschlagen: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   Future<void> _deleteEntry(String id) async {
-    await _supabase.from('excel_liste').delete().eq('id', id);
+    final owner = widget.owner.trim();
+    if (owner.isEmpty || id.isEmpty) return;
+
+    try {
+      await _supabase
+          .from('_tableName')
+          .delete()
+          .eq('id', id)
+          .eq('owner', owner);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Löschen fehlgeschlagen: $e')),
+      );
+    }
+  }
+
+  double _parseAmount(dynamic value) {
+    if (value is num) return value.toDouble();
+    if (value == null) return 0;
+    return double.tryParse(value.toString().replaceAll(',', '.')) ?? 0;
   }
 
   @override
@@ -119,8 +167,8 @@ class _ExcelListPageState extends State<ExcelListPage> {
                     ),
                     const SizedBox(width: 8),
                     FilledButton(
-                      onPressed: _addEntry,
-                      child: const Text('Speichern'),
+                      onPressed: _saving ? null : _addEntry,
+                      child: Text(_saving ? '...' : 'Speichern'),
                     ),
                   ],
                 ),
@@ -129,7 +177,7 @@ class _ExcelListPageState extends State<ExcelListPage> {
           ),
           const Divider(height: 1),
           Expanded(
-            child: StreamBuilder(
+            child: StreamBuilder<List>(
               stream: _stream,
               builder: (context, snapshot) {
                 if (snapshot.hasError) {
@@ -143,7 +191,7 @@ class _ExcelListPageState extends State<ExcelListPage> {
                 double einnahmen = 0;
                 double ausgaben = 0;
                 for (final r in rows) {
-                  final b = (r['betrag'] as num).toDouble();
+                  final b = _parseAmount(r['betrag']);
                   if (r['typ'] == 'Einnahme') {
                     einnahmen += b;
                   } else {
@@ -192,13 +240,14 @@ class _ExcelListPageState extends State<ExcelListPage> {
                             ],
                             rows: rows.map((r) {
                               final isEinnahme = r['typ'] == 'Einnahme';
+                              final amount = _parseAmount(r['betrag']);
                               return DataRow(
                                 cells: [
-                                  DataCell(Text(r['ware'] ?? '')),
-                                  DataCell(Text(r['typ'] ?? '')),
+                                  DataCell(Text((r['ware'] ?? '').toString())),
+                                  DataCell(Text((r['typ'] ?? '').toString())),
                                   DataCell(
                                     Text(
-                                      '${(r['betrag'] as num).toStringAsFixed(2)} €',
+                                      '${amount.toStringAsFixed(2)} €',
                                       style: TextStyle(
                                         color: isEinnahme
                                             ? Colors.green
@@ -207,7 +256,13 @@ class _ExcelListPageState extends State<ExcelListPage> {
                                       ),
                                     ),
                                   ),
-                                  DataCell(Text(r['notiz'] ?? '-')),
+                                  DataCell(
+                                    Text(
+                                      (r['notiz'] ?? '').toString().isEmpty
+                                          ? '-'
+                                          : (r['notiz'] ?? '').toString(),
+                                    ),
+                                  ),
                                   DataCell(
                                     IconButton(
                                       icon: const Icon(

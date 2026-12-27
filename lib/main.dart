@@ -4,6 +4,7 @@ import 'push_notifications_stub.dart'
     if (dart.library.js_interop) 'push_notifications_web.dart';
 
 import 'list.dart';
+import 'settings.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -36,7 +37,7 @@ class UserSession { // NEU: Hält Rolle und Mandanten-Zuordnung nach Login
 }
 
 // NEU: Zentrale Einstellungen für Push-Benachrichtigungen (pro Session/User)
-class AppSettingsController extends ChangeNotifier {
+class AppSettingsController extends ChangeNotifier implements SettingsController {
   static const _storagePrefix = 'messenger_push_enabled_v1_'; // NEU
   static const _vapidPublicKey = String.fromEnvironment(
     'VAPID_PUBLIC_KEY',
@@ -45,6 +46,8 @@ class AppSettingsController extends ChangeNotifier {
 
   String? _activeUserKey; // NEU
   bool _pushEnabled = false;
+
+  @override
   bool get pushEnabled => _pushEnabled;
 
   // NEU: Beim Login/Session-Start gespeicherten Zustand laden
@@ -71,6 +74,7 @@ class AppSettingsController extends ChangeNotifier {
     }
   }
 
+  @override
   Future<bool> setPushEnabled(bool enabled) async {
 
     final user = (_activeUserKey ?? '').trim();
@@ -133,6 +137,15 @@ class UnreadChatsController extends ChangeNotifier {
     _initializedOnce = false; // NEU
     notifyListeners(); // NEU
   } // NEU
+
+  void reset() { // NEU: Setzt den RAM-Stand beim Logout komplett zurück
+    _boundUser = null;
+    _unreadPartners.clear();
+    _seenMessageKeys.clear();
+    _lastReadWatermarkByChat.clear();
+    _initializedOnce = false;
+    notifyListeners();
+  }
 
   void markRead(String? partner, {String? currentUser, String? watermark}) { // GEÄNDERT: Speichert Wasserstand mit
     if (partner == null || partner.isEmpty) return; // Bestehend
@@ -455,8 +468,19 @@ class _BottomMenuShellState extends State<BottomMenuShell> {
             unreadChats: widget.unreadChats, // NEU
             isActiveTab: safeIndex == 0, // NEU
           ),
-          if (isSeller) const ExcelListPage(),
-          SettingsPage(session: widget.session, settings: widget.settings),
+          if (isSeller) ExcelListPage(owner: widget.session.name),
+          SettingsPage( // GEÄNDERT: Übergibt jetzt die entkoppelten Helfer & Session-Info
+            session: SettingsSessionInfo(
+              name: widget.session.name,
+              role: widget.session.role,
+            ),
+            settings: widget.settings,
+            supabaseClient: supabase,
+            buildChatId: buildChatId,
+            isRunningAsPwa: isRunningAsPwa,
+            isIosWeb: isIosWeb,
+            onTriggerInstallPrompt: triggerInstallPrompt,
+          ),
         ];
 
         final destinations = <NavigationDestination>[
@@ -497,224 +521,6 @@ class _BottomMenuShellState extends State<BottomMenuShell> {
           ),
         );
       },
-    );
-  }
-}
-
-// NEU: Eigene Einstellungs-Seite für Push-Schalter & Chat-Löschung (nur Verkäufer)
-class SettingsPage extends StatefulWidget {
-  final UserSession session;
-  final AppSettingsController settings;
-
-  const SettingsPage({
-    super.key,
-    required this.session,
-    required this.settings,
-  });
-
-  @override
-  State<SettingsPage> createState() => _SettingsPageState();
-}
-
-class _SettingsPageState extends State<SettingsPage> {
-  List<String> _partners = [];
-  String? _selectedChatPartner;
-  bool _loadingPartners = true;
-  bool _deleting = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _loadPartnersForDelete();
-  }
-
-  Future<void> _loadPartnersForDelete() async {
-    if (!widget.session.isSeller) { // NEU: Käufer laden keine Lösch-Liste
-      setState(() => _loadingPartners = false);
-      return;
-    }
-    setState(() => _loadingPartners = true);
-    try {
-      final rows = await supabase
-          .from('Messengerapp_Login')
-          .select('Name')
-          .eq('rolle', 'kaeufer')
-          .eq('erstellt_von', widget.session.name)
-          .order('Name', ascending: true);
-
-      final names = rows
-          .map((r) => (r['Name'] ?? '').toString())
-          .where((n) => n.isNotEmpty)
-          .toList();
-
-      if (!mounted) return;
-      setState(() {
-        _partners = names;
-        _selectedChatPartner = names.isNotEmpty ? names.first : null;
-      });
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Partner konnten nicht geladen werden: $e')),
-      );
-    } finally {
-      if (mounted) setState(() => _loadingPartners = false);
-    }
-  }
-
-  Future<void> _deleteSelectedChatHistory() async {
-    // NEU: Harte Rollen-Guard (nicht nur UI-Ausblendung)
-    if (!widget.session.isSeller) { // NEU
-      if (!mounted) return; // NEU
-      ScaffoldMessenger.of(context).showSnackBar( // NEU
-        const SnackBar(content: Text('Nur Verkäufer dürfen den Chatverlauf löschen.')), // NEU
-      ); // NEU
-      return; // NEU
-    } // NEU
-
-    final partner = _selectedChatPartner;
-    if (partner == null) return;
-
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Chatverlauf löschen?'),
-        content: Text(
-          'Alle Nachrichten zwischen ${widget.session.name} und $partner werden unwiderruflich gelöscht.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Abbrechen'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.red),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Endgültig löschen'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed != true) return;
-
-    setState(() => _deleting = true);
-    final chatId = buildChatId(widget.session.name, partner);
-    try {
-      // NEU: Löscht den kompletten 1:1-Chatverlauf anhand der deterministischen chat_id
-      await supabase.from('Messengerapp_Chat').delete().eq('chat_id', chatId);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar( // GEÄNDERT: Nach mounted-Guard aufrufen
-        SnackBar(content: Text('Chatverlauf mit $partner wurde gelöscht.')),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar( // GEÄNDERT
-        SnackBar(content: Text('Löschen fehlgeschlagen: $e')),
-      );
-    } finally {
-      if (mounted) setState(() => _deleting = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Einstellungen')),
-      body: AnimatedBuilder( // NEU: Reagiert auf Änderungen am Push-Schalter
-        animation: widget.settings,
-        builder: (context, _) {
-          return ListView(
-            padding: const EdgeInsets.all(16),
-            children: [
-              if (!isRunningAsPwa()) ...[
-                Card(
-                  margin: const EdgeInsets.only(bottom: 16),
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            const Icon(Icons.install_mobile),
-                            const SizedBox(width: 8),
-                            Text(
-                              'Auf Home-Bildschirm installieren',
-                              style: Theme.of(context).textTheme.titleSmall,
-                            ),
-                          ],
-                        ),
-                        if (!isIosWeb()) ...[
-                          const SizedBox(height: 12),
-                          FilledButton.icon(
-                            onPressed: () => triggerInstallPrompt(),
-                            icon: const Icon(Icons.download),
-                            label: const Text('Installieren'),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-              SwitchListTile( // NEU: Pushnachrichten auf Ja/Nein stellen
-                title: const Text('Pushnachrichten'),
-                subtitle: Text(
-                  widget.settings.pushEnabled
-                      ? 'Status: Ja (Browser-Benachrichtigungen aktiv)'
-                      : 'Status: Nein',
-                ),
-                value: widget.settings.pushEnabled,
-                onChanged: (val) async {
-                  final ok = await widget.settings.setPushEnabled(val);
-                  if (!context.mounted) return;
-                  if (val && !ok) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Browser hat Push-Berechtigung abgelehnt.'),
-                      ),
-                    );
-                  }
-                },
-              ),
-              const Divider(height: 32),
-              if (widget.session.isSeller) ...[ // NEU: Lösch-Funktion ausschließlich für Verkäufer
-                Text(
-                  'Chatverlauf löschen (nur Verkäufer)',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 12),
-                if (_loadingPartners)
-                  const LinearProgressIndicator()
-                else if (_partners.isEmpty)
-                  const Text('Keine Käufer-Chats vorhanden.')
-                else ...[
-                  DropdownButtonFormField<String>(
-                    key: ValueKey(_selectedChatPartner), // NEU: Synchronisiert bei Änderung
-                    initialValue: _selectedChatPartner, // GEÄNDERT
-                    decoration: const InputDecoration(
-                      labelText: 'Chat auswählen',
-                      border: OutlineInputBorder(),
-                    ),
-                    items: _partners
-                        .map((p) => DropdownMenuItem(value: p, child: Text(p)))
-                        .toList(),
-                    onChanged: (val) => setState(() => _selectedChatPartner = val),
-                  ),
-                  const SizedBox(height: 12),
-                  FilledButton.icon(
-                    style: FilledButton.styleFrom(backgroundColor: Colors.red),
-                    onPressed: _deleting ? null : _deleteSelectedChatHistory,
-                    icon: const Icon(Icons.delete_forever),
-                    label: Text(_deleting ? 'Lösche...' : 'Chatverlauf komplett löschen'),
-                  ),
-                ],
-              ],
-            ],
-          );
-        },
-      ),
     );
   }
 }
@@ -902,6 +708,7 @@ class _MessengerPageState extends State<MessengerPage> {
   }
 
   void _logout() {
+    widget.unreadChats.reset(); // NEU: Verhindert Rest-Punkte beim nächsten Login
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(
         builder: (_) => LoginGate(

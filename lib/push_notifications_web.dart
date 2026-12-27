@@ -21,19 +21,26 @@ Future<bool> requestWebPushPermission() async {
 Future<void> showWebPushNotification({
   required String title,
   required String body,
+  String? sender,
 }) async {
   if (web.Notification.permission != 'granted') return;
 
-  const safeBody = 'Nachricht erhalten';
+  final cleanSender = (sender ?? '').trim();
+  final cleanBody = body.trim();
+  final effectiveTitle =
+      cleanSender.isNotEmpty ? '$title · $cleanSender' : title;
+  final effectiveBody = cleanBody.isNotEmpty
+      ? (cleanSender.isNotEmpty ? 'Neue Nachricht von $cleanSender' : cleanBody)
+      : 'Nachricht erhalten';
 
   try {
     final container = web.window.navigator.serviceWorker;
     final registration = await container.ready.toDart;
     await registration
         .showNotification(
-          title,
+          effectiveTitle,
           web.NotificationOptions(
-            body: safeBody,
+            body: effectiveBody,
             icon: 'icons/Icon-192.png',
             badge: 'icons/Icon-192.png',
           ),
@@ -44,7 +51,10 @@ Future<void> showWebPushNotification({
     // Fallback, falls kein aktiver Service Worker bereitsteht
   }
 
-  web.Notification(title, web.NotificationOptions(body: safeBody));
+  web.Notification(
+    effectiveTitle,
+    web.NotificationOptions(body: effectiveBody),
+  );
 }
 
 bool isRunningAsPwa() {
