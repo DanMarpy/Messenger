@@ -160,6 +160,8 @@ class UnreadChatsController extends ChangeNotifier {
   }) {
     bindUser(currentUser);
 
+    if (rows.isEmpty) return; // NEU: Leeren Start-Snapshot nach Reload nicht als Seed werten
+
     // Beim allerersten Stream-Snapshot nur Keys merken, damit alte Chats
     // nach einem Reload nicht alle sofort als "neu" aufleuchten.
     if (!_initializedOnce) { // NEU
@@ -776,6 +778,7 @@ class _MessengerPageState extends State<MessengerPage> {
   List<String> _partners = [];
   String? _selectedPartner;
   bool _loadingPartners = true;
+  List<Map<String, dynamic>> _latestRows = const []; // NEU: Letzter Snapshot für ChoiceChip.onSelected
 
   @override
   void initState() {
@@ -1005,6 +1008,23 @@ class _MessengerPageState extends State<MessengerPage> {
         .toList(); // NEU
   } // NEU
 
+  String? _latestWatermarkForChat( // NEU: Einheitliche Wasserstand-Berechnung
+    List<Map<String, dynamic>> rows,
+    String? chatId,
+  ) {
+    if (chatId == null || chatId.isEmpty) return null;
+    String? latestWatermark;
+    for (final r in rows) {
+      if ((r['chat_id'] ?? '').toString() == chatId) {
+        final wm = '${r['created_at'] ?? ''}|${r['id'] ?? ''}';
+        if (latestWatermark == null || wm.compareTo(latestWatermark) > 0) {
+          latestWatermark = wm;
+        }
+      }
+    }
+    return latestWatermark;
+  }
+
   @override
   Widget build(BuildContext context) {
     final me = widget.session.name;
@@ -1083,7 +1103,14 @@ class _MessengerPageState extends State<MessengerPage> {
                                     selected: selected,
                                     onSelected: (_) {
                                       setState(() => _selectedPartner = p);
-                                      widget.unreadChats.markRead(p);
+                                      widget.unreadChats.markRead( // GEÄNDERT: Mit currentUser & Wasserstand
+                                        p,
+                                        currentUser: me,
+                                        watermark: _latestWatermarkForChat(
+                                          _latestRows,
+                                          buildChatId(me, p),
+                                        ),
+                                      );
                                     },
                                   ),
                                 );
@@ -1098,6 +1125,7 @@ class _MessengerPageState extends State<MessengerPage> {
               stream: _stream, // GEÄNDERT
               builder: (context, snapshot) { // GEÄNDERT
                 final rows = _castRows(snapshot.data); // GEÄNDERT: Cast statt List<dynamic>
+                _latestRows = rows; // NEU: Aktuelle Zeilen für Chip-Klick merken
 
                 WidgetsBinding.instance.addPostFrameCallback((_) { // NEU: Unread-State nach Frame aktualisieren
                   if (!mounted) return; // NEU
@@ -1108,21 +1136,10 @@ class _MessengerPageState extends State<MessengerPage> {
                     isMessengerTabActive: widget.isActiveTab, // NEU
                   ); // NEU
                   if (widget.isActiveTab && _selectedPartner != null) {
-                    String? latestWatermark; // NEU: Letzte Nachricht des aktiven Chats merken
-                    if (activeChatId != null) { // NEU
-                      for (final r in rows) { // NEU
-                        if ((r['chat_id'] ?? '').toString() == activeChatId) { // NEU
-                          final wm = '${r['created_at'] ?? ''}|${r['id'] ?? ''}'; // NEU
-                          if (latestWatermark == null || wm.compareTo(latestWatermark) > 0) { // NEU
-                            latestWatermark = wm; // NEU
-                          } // NEU
-                        } // NEU
-                      } // NEU
-                    } // NEU
                     widget.unreadChats.markRead( // GEÄNDERT
-                      _selectedPartner, // GEÄNDERT
-                      currentUser: me, // NEU
-                      watermark: latestWatermark, // NEU
+                      _selectedPartner, // Bestehend
+                      currentUser: me, // Bestehend
+                      watermark: _latestWatermarkForChat(rows, activeChatId), // GEÄNDERT: Ersetzt die Schleife
                     ); // GEÄNDERT
                   }
                 }); // NEU
