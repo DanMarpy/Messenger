@@ -73,7 +73,7 @@ class _ExcelListPageState extends State<ExcelListPage> {
 
     try {
       await _supabase
-          .from('_tableName')
+          .from(_tableName)
           .delete()
           .eq('id', id)
           .eq('owner', owner);
