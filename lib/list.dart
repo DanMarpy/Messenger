@@ -1,3 +1,4 @@
+import 'dart:async'; // NEU: Für unawaited beim Channel-Cleanup
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
@@ -21,12 +22,71 @@ class _ExcelListPageState extends State<ExcelListPage> {
   final _notizCtrl = TextEditingController();
   String _typ = 'Ausgabe';
   bool _saving = false;
+  bool _loading = true; // NEU
+  String? _error; // NEU
+  List<Map<String, dynamic>> _rows = const []; // GEÄNDERT: Expliziter State statt StreamBuilder
 
-  late final Stream<List> _stream = _supabase
-      .from('Messengerapp_List')
-      .stream(primaryKey: ['id'])
-      .eq('owner', widget.owner)
-      .order('created_at', ascending: false);
+  RealtimeChannel? _channel; // NEU
+
+  @override
+  void initState() { // NEU
+    super.initState(); // NEU
+    _reloadEntries(); // NEU
+    _subscribeRealtime(); // NEU
+  } // NEU
+
+  void _subscribeRealtime() { // NEU: Ergänzt den Reload um Live-Events anderer Clients
+    final owner = widget.owner.trim();
+    if (owner.isEmpty) return;
+
+    _channel = _supabase
+        .channel('public:$_tableName:$owner')
+        .onPostgresChanges(
+          event: PostgresChangeEvent.all,
+          schema: 'public',
+          table: _tableName,
+          filter: PostgresChangeFilter(
+            type: PostgresChangeFilterType.eq,
+            column: 'owner',
+            value: owner,
+          ),
+          callback: (_) => _reloadEntries(silent: true),
+        )
+        .subscribe();
+  }
+
+  Future<void> _reloadEntries({bool silent = false}) async { // NEU: Zuverlässiger DB-Abgleich
+    final owner = widget.owner.trim();
+    if (owner.isEmpty) return;
+
+    if (!silent && mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+
+    try {
+      final data = await _supabase
+          .from(_tableName)
+          .select()
+          .eq('owner', owner)
+          .order('created_at', ascending: false);
+
+      if (!mounted) return;
+      setState(() {
+        _rows = List<Map<String, dynamic>>.from(data);
+        _loading = false;
+        _error = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _error = e.toString();
+      });
+    }
+  }
 
   Future<void> _addEntry() async {
     final owner = widget.owner.trim();
@@ -57,6 +117,8 @@ class _ExcelListPageState extends State<ExcelListPage> {
       _wareCtrl.clear();
       _betragCtrl.clear();
       _notizCtrl.clear();
+
+      await _reloadEntries(silent: true); // NEU: Sofortiger Abgleich nach Insert
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -71,14 +133,22 @@ class _ExcelListPageState extends State<ExcelListPage> {
     final owner = widget.owner.trim();
     if (owner.isEmpty || id.isEmpty) return;
 
+    final previousRows = List<Map<String, dynamic>>.from(_rows); // NEU: Rollback-Sicherung
+    setState(() { // NEU: Sofort aus GUI entfernen
+      _rows = _rows.where((r) => r['id'].toString() != id).toList(); // NEU
+    }); // NEU
+
     try {
       await _supabase
           .from(_tableName)
           .delete()
           .eq('id', id)
           .eq('owner', owner);
+
+      await _reloadEntries(silent: true); // NEU: Unabhängig von Realtime nachladen
     } catch (e) {
       if (!mounted) return;
+      setState(() => _rows = previousRows); // NEU: Bei Fehler wiederherstellen
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('Löschen fehlgeschlagen: $e')),
       );
@@ -93,6 +163,10 @@ class _ExcelListPageState extends State<ExcelListPage> {
 
   @override
   void dispose() {
+    final ch = _channel; // NEU
+    if (ch != null) { // NEU
+      unawaited(_supabase.removeChannel(ch)); // NEU
+    } // NEU
     _wareCtrl.dispose();
     _betragCtrl.dispose();
     _notizCtrl.dispose();
@@ -101,8 +175,28 @@ class _ExcelListPageState extends State<ExcelListPage> {
 
   @override
   Widget build(BuildContext context) {
+    double einnahmen = 0;
+    double ausgaben = 0;
+    for (final r in _rows) { // GEÄNDERT: Nutzt _rows statt StreamBuilder-Snapshot
+      final b = _parseAmount(r['betrag']);
+      if (r['typ'] == 'Einnahme') {
+        einnahmen += b;
+      } else {
+        ausgaben += b;
+      }
+    }
+    final saldo = einnahmen - ausgaben;
+
     return Scaffold(
-      appBar: AppBar(title: const Text('Ware & Einnahmen / Ausgaben')),
+      appBar: AppBar(title: const Text('Ware & Einnahmen / Ausgaben'),
+      actions: [ // NEU: Manueller Refresh-Button
+          IconButton( // NEU
+            icon: const Icon(Icons.refresh), // NEU
+            tooltip: 'Aktualisieren', // NEU
+            onPressed: () => _reloadEntries(), // NEU
+          ), // NEU
+        ], // NEU
+      ),
       body: Column(
         children: [
           Padding(
@@ -176,114 +270,90 @@ class _ExcelListPageState extends State<ExcelListPage> {
             ),
           ),
           const Divider(height: 1),
-          Expanded(
-            child: StreamBuilder<List>(
-              stream: _stream,
-              builder: (context, snapshot) {
-                if (snapshot.hasError) {
-                  return Center(child: Text('Fehler: ${snapshot.error}'));
-                }
-                if (!snapshot.hasData) {
-                  return const Center(child: CircularProgressIndicator());
-                }
-
-                final rows = snapshot.data!;
-                double einnahmen = 0;
-                double ausgaben = 0;
-                for (final r in rows) {
-                  final b = _parseAmount(r['betrag']);
-                  if (r['typ'] == 'Einnahme') {
-                    einnahmen += b;
-                  } else {
-                    ausgaben += b;
-                  }
-                }
-                final saldo = einnahmen - ausgaben;
-
-                return Column(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 10,
-                      ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(
-                            'Einnahmen: ${einnahmen.toStringAsFixed(2)} €',
-                            style: const TextStyle(color: Colors.green),
-                          ),
-                          Text(
-                            'Ausgaben: ${ausgaben.toStringAsFixed(2)} €',
-                            style: const TextStyle(color: Colors.red),
-                          ),
-                          Text(
-                            'Saldo: ${saldo.toStringAsFixed(2)} €',
-                            style: const TextStyle(fontWeight: FontWeight.bold),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const Divider(height: 1),
-                    Expanded(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
+          Padding( // GEÄNDERT: Summenleiste direkt aus _rows (vorher im StreamBuilder)
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  'Einnahmen: ${einnahmen.toStringAsFixed(2)} €',
+                  style: const TextStyle(color: Colors.green),
+                ),
+                Text(
+                  'Ausgaben: ${ausgaben.toStringAsFixed(2)} €',
+                  style: const TextStyle(color: Colors.red),
+                ),
+                Text(
+                  'Saldo: ${saldo.toStringAsFixed(2)} €',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded( // GEÄNDERT: StreamBuilder entfernt, direkt _loading / _error / RefreshIndicator + _rows
+            child: _loading // NEU
+                ? const Center(child: CircularProgressIndicator()) // NEU
+                : _error != null // NEU
+                    ? Center(child: Text('Fehler: $_error')) // NEU
+                    : RefreshIndicator( // NEU: Pull-to-Refresh
+                        onRefresh: () => _reloadEntries(), // NEU
                         child: SingleChildScrollView(
-                          child: DataTable(
-                            columns: const [
-                              DataColumn(label: Text('Ware')),
-                              DataColumn(label: Text('Typ')),
-                              DataColumn(label: Text('Betrag')),
-                              DataColumn(label: Text('Notiz')),
-                              DataColumn(label: Text('')),
-                            ],
-                            rows: rows.map((r) {
-                              final isEinnahme = r['typ'] == 'Einnahme';
-                              final amount = _parseAmount(r['betrag']);
-                              return DataRow(
-                                cells: [
-                                  DataCell(Text((r['ware'] ?? '').toString())),
-                                  DataCell(Text((r['typ'] ?? '').toString())),
-                                  DataCell(
-                                    Text(
-                                      '${amount.toStringAsFixed(2)} €',
-                                      style: TextStyle(
-                                        color: isEinnahme
-                                            ? Colors.green
-                                            : Colors.red,
-                                        fontWeight: FontWeight.w600,
+                          physics: const AlwaysScrollableScrollPhysics(), // NEU: Erlaubt Pull-to-Refresh auch bei wenig Zeilen
+                          scrollDirection: Axis.horizontal,
+                          child: SingleChildScrollView(
+                            child: DataTable(
+                              columns: const [
+                                DataColumn(label: Text('Ware')),
+                                DataColumn(label: Text('Typ')),
+                                DataColumn(label: Text('Betrag')),
+                                DataColumn(label: Text('Notiz')),
+                                DataColumn(label: Text('')),
+                              ],
+                              rows: _rows.map((r) { // GEÄNDERT: _rows statt snapshot.data!
+                                final id = r['id']?.toString() ?? ''; // NEU: Null-sichere ID
+                                final isEinnahme = r['typ'] == 'Einnahme';
+                                final amount = _parseAmount(r['betrag']);
+                                return DataRow(
+                                  cells: [
+                                    DataCell(Text((r['ware'] ?? '').toString())),
+                                    DataCell(Text((r['typ'] ?? '').toString())),
+                                    DataCell(
+                                      Text(
+                                        '${amount.toStringAsFixed(2)} €',
+                                        style: TextStyle(
+                                          color: isEinnahme
+                                              ? Colors.green
+                                              : Colors.red,
+                                          fontWeight: FontWeight.w600,
+                                        ),
                                       ),
                                     ),
-                                  ),
-                                  DataCell(
-                                    Text(
-                                      (r['notiz'] ?? '').toString().isEmpty
-                                          ? '-'
-                                          : (r['notiz'] ?? '').toString(),
-                                    ),
-                                  ),
-                                  DataCell(
-                                    IconButton(
-                                      icon: const Icon(
-                                        Icons.delete_outline,
-                                        size: 20,
+                                    DataCell(
+                                      Text(
+                                        (r['notiz'] ?? '').toString().isEmpty
+                                            ? '-'
+                                            : (r['notiz'] ?? '').toString(),
                                       ),
-                                      onPressed: () =>
-                                          _deleteEntry(r['id'].toString()),
                                     ),
-                                  ),
-                                ],
-                              );
-                            }).toList(),
+                                    DataCell(
+                                      IconButton(
+                                        icon: const Icon(
+                                          Icons.delete_outline,
+                                          size: 20,
+                                        ),
+                                        onPressed: id.isEmpty // GEÄNDERT: Guard bei leerer ID
+                                            ? null
+                                            : () => _deleteEntry(id),
+                                      ),
+                                    ),
+                                  ],
+                                );
+                              }).toList(),
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
-                );
-              },
-            ),
           ),
         ],
       ),
